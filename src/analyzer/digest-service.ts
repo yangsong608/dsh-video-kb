@@ -18,6 +18,15 @@ export interface DigestReport {
     curationNote: string
   }>
   draftSkills: Array<{ id: string; slug: string; name: string }>
+  learningTasks: Array<{
+    topicId: string
+    topicName: string
+    stepId: string
+    phase: string
+    title: string
+    estimatedMinutes: number
+    progressPct: number
+  }>
   recallPick: {
     id: string
     title: string
@@ -86,6 +95,8 @@ export class DigestService {
       .slice(0, 5)
       .map(s => ({ id: s.id, slug: s.slug, name: s.name }))
 
+    const learningTasks = this.repo.listActiveLearningTodayTasks(3)
+
     // 遗忘曲线唤醒：从 7–60 天前的正式库高分（>=3.8 或 L3）笔记中挑选 1 条复习
     const minAgeMs = 7 * 86_400_000
     const maxAgeMs = 60 * 86_400_000
@@ -139,6 +150,12 @@ export class DigestService {
     if (draftSkills.length > 0) {
       wxLines.push('', `🧪 待审草稿 Skill（${draftSkills.length} 个）：${draftSkills.map(s => s.name).join('、')}`)
     }
+    if (learningTasks.length > 0) {
+      wxLines.push('', '🎓 今日待学计划任务：')
+      learningTasks.forEach((lt, idx) => {
+        wxLines.push(`${idx + 1}. [${lt.topicName} · ${lt.progressPct}%] ${lt.phase} - ${lt.title}（约 ${lt.estimatedMinutes} 分钟）`)
+      })
+    }
     if (recallPick) {
       wxLines.push(
         '',
@@ -163,6 +180,13 @@ export class DigestService {
       ...(draftSkills.length > 0
         ? ['## 🧪 待审安装 Skill', ...draftSkills.map(s => `- **${s.name}** (\`${s.slug}\`)`), '']
         : []),
+      ...(learningTasks.length > 0
+        ? [
+            '## 🎓 今日待学计划任务',
+            ...learningTasks.map((lt, i) => `${i + 1}. **[${lt.topicName} · 进度 ${lt.progressPct}%]** ${lt.phase} — ${lt.title}（预计 ${lt.estimatedMinutes} 分钟）`),
+            '',
+          ]
+        : []),
       ...(recallPick
         ? [
             `## 🕰️ 遗忘曲线唤醒（${recallPick.daysAgo} 天前收藏）`,
@@ -184,6 +208,7 @@ export class DigestService {
       quarantinedCount: quarantinedRecent.length,
       topPicks,
       draftSkills,
+      learningTasks,
       recallPick,
       markdownText: mdLines.join('\n'),
       wechatText: wxLines.join('\n'),

@@ -9,12 +9,20 @@ import type {
   EntityRecord,
   EvergreenWikiPerspective,
   EvergreenWikiRecord,
+  ExamDifficulty,
   ExtractedArtifact,
   GraphEdgeRecord,
   GraphLodMode,
   GraphNodeType,
   GraphRelation,
   GraphView,
+  LearningExamGradingItem,
+  LearningExamQuestion,
+  LearningExamRecord,
+  LearningOverviewStats,
+  LearningPlanRecord,
+  LearningPlanStep,
+  LearningWrongQuestion,
   LibraryStatus,
   MindMapNode,
   NoveltyStatus,
@@ -23,6 +31,10 @@ import type {
   SearchRequest,
   SkillRecord,
   SkillStatus,
+  TopicBreadthRadar,
+  TopicDocumentKind,
+  TopicDocumentRecord,
+  TopicKind,
   TopicRecord,
   ValueTier,
   VideoChapter,
@@ -43,6 +55,15 @@ function safeJsonArray<T>(raw: unknown): T[] {
     return Array.isArray(parsed) ? parsed as T[] : []
   } catch {
     return []
+  }
+}
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || raw.trim() === '') return fallback
+  try {
+    return JSON.parse(raw) as T
+  } catch {
+    return fallback
   }
 }
 
@@ -1733,63 +1754,175 @@ export class VideoKbRepository {
     }
   }
 
-  upsertTopic(input: { id?: string; name: string; description?: string }): TopicRecord {
+  private mapTopicRow(row: Record<string, unknown>, includeLearningStats = false): TopicRecord {
+    const kindRaw = String(row.kind ?? 'product')
+    const kind: TopicKind = (kindRaw === 'product' || kindRaw === 'industry' || kindRaw === 'tech' || kindRaw === 'learning')
+      ? kindRaw
+      : 'product'
+    const id = String(row.id)
+    const record: TopicRecord = {
+      id,
+      name: String(row.name),
+      description: String(row.description ?? ''),
+      kind,
+      goal: String(row.goal ?? ''),
+      autoExpand: Number(row.auto_expand ?? 0) === 1,
+      lastExpandedAt: row.last_expanded_at ? String(row.last_expanded_at) : null,
+      breadthRadar: row.breadth_radar_json ? safeJsonParse<TopicBreadthRadar | null>(String(row.breadth_radar_json), null) : null,
+      researchedTopics: safeJsonParse<string[]>(String(row.researched_topics_json ?? '[]'), []),
+      mindmap: row.mindmap_json ? safeJsonParse<MindMapNode | null>(String(row.mindmap_json), null) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      videoCount: row.video_count !== undefined ? Number(row.video_count ?? 0) : undefined,
+      docCount: row.doc_count !== undefined ? Number(row.doc_count ?? 0) : undefined,
+    }
+    if (includeLearningStats && kind === 'learning') {
+      record.learningStats = this.getLearningOverviewStats(id)
+    }
+    return record
+  }
+
+  upsertTopic(input: {
+    id?: string
+    name: string
+    description?: string
+    kind?: TopicKind
+    goal?: string
+    autoExpand?: boolean
+  }): TopicRecord {
     const name = input.name.trim()
-    const id = input.id?.trim() || `topic-${slugify(name)}-${crypto.createHash('sha1').update(name).digest('hex').slice(0, 6)}`
+    const kind: TopicKind = input.kind ?? 'product'
+    const id = input.id?.trim() || `topic-${slugify(name)}-${crypto.createHash('sha1').update(`${kind}:${name}`).digest('hex').slice(0, 6)}`
     const now = nowIso()
-    const existingByName = this.db.prepare('SELECT id FROM topics WHERE name = ?').get(name) as { id: string } | undefined
-    const targetId = existingByName?.id ?? id
+    const existingById = input.id?.trim()
+      ? (this.db.prepare('SELECT id, kind FROM topics WHERE id = ?').get(input.id.trim()) as { id: string; kind: string } | undefined)
+      : undefined
+    const existingByName = !existingById
+      ? (this.db.prepare('SELECT id, kind FROM topics WHERE name = ?').get(name) as { id: string; kind: string } | undefined)
+      : undefined
+    const targetId = existingById?.id ?? existingByName?.id ?? id
+    const resolvedKind = input.kind ?? ((existingById?.kind ?? existingByName?.kind ?? 'product') as TopicKind)
     this.db.prepare(`
-      INSERT INTO topics (id, name, description, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO topics (id, name, description, kind, goal, auto_expand, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         description = COALESCE(NULLIF(excluded.description, ''), topics.description),
+        kind = excluded.kind,
+        goal = COALESCE(NULLIF(excluded.goal, ''), topics.goal),
+        auto_expand = excluded.auto_expand,
         updated_at = excluded.updated_at
-    `).run(targetId, name, input.description?.trim() ?? '', now, now)
+    `).run(
+      targetId,
+      name,
+      input.description?.trim() ?? '',
+      resolvedKind,
+      input.goal?.trim() ?? '',
+      input.autoExpand ? 1 : 0,
+      now,
+      now,
+    )
     return this.getTopicById(targetId)!
+  }
+
+  updateTopic(id: string, patch: {
+    name?: string
+    description?: string
+    kind?: TopicKind
+    goal?: string
+    autoExpand?: boolean
+    lastExpandedAt?: string | null
+    breadthRadar?: TopicBreadthRadar | null
+    researchedTopics?: string[]
+    mindmap?: MindMapNode | null
+  }): TopicRecord | null {
+    const existing = this.getTopicById(id)
+    if (!existing) return null
+    const now = nowIso()
+    this.db.prepare(`
+      UPDATE topics SET
+        name = ?,
+        description = ?,
+        kind = ?,
+        goal = ?,
+        auto_expand = ?,
+        last_expanded_at = ?,
+        breadth_radar_json = ?,
+        researched_topics_json = ?,
+        mindmap_json = ?,
+        updated_at = ?
+      WHERE id = ?
+    `).run(
+      patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
+      patch.description !== undefined ? patch.description.trim() : existing.description,
+      patch.kind !== undefined ? patch.kind : existing.kind,
+      patch.goal !== undefined ? patch.goal.trim() : existing.goal,
+      patch.autoExpand !== undefined ? (patch.autoExpand ? 1 : 0) : (existing.autoExpand ? 1 : 0),
+      patch.lastExpandedAt !== undefined ? patch.lastExpandedAt : existing.lastExpandedAt,
+      patch.breadthRadar !== undefined ? (patch.breadthRadar ? JSON.stringify(patch.breadthRadar) : null) : (existing.breadthRadar ? JSON.stringify(existing.breadthRadar) : null),
+      JSON.stringify(patch.researchedTopics !== undefined ? patch.researchedTopics : existing.researchedTopics),
+      patch.mindmap !== undefined ? (patch.mindmap ? JSON.stringify(patch.mindmap) : null) : (existing.mindmap ? JSON.stringify(existing.mindmap) : null),
+      now,
+      id,
+    )
+    return this.getTopicById(id)
   }
 
   getTopicById(id: string): TopicRecord | null {
     const row = this.db.prepare(`
-      SELECT t.*, COUNT(tv.video_id) AS video_count
+      SELECT t.*,
+        (SELECT COUNT(*) FROM topic_videos tv WHERE tv.topic_id = t.id) AS video_count,
+        (SELECT COUNT(*) FROM topic_documents td WHERE td.topic_id = t.id) AS doc_count
       FROM topics t
-      LEFT JOIN topic_videos tv ON tv.topic_id = t.id
       WHERE t.id = ?
-      GROUP BY t.id
     `).get(id) as Record<string, unknown> | undefined
     if (!row) return null
-    return {
-      id: String(row.id),
-      name: String(row.name),
-      description: String(row.description ?? ''),
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-      videoCount: Number(row.video_count ?? 0),
-    }
+    return this.mapTopicRow(row, true)
   }
 
-  listTopics(): TopicRecord[] {
+  listTopics(filter?: { kind?: TopicKind | 'topic' | 'all' }): TopicRecord[] {
+    const kind = filter?.kind
+    let where = ''
+    const params: string[] = []
+    if (kind === 'topic') {
+      where = `WHERE t.kind != 'learning'`
+    } else if (kind && kind !== 'all') {
+      where = `WHERE t.kind = ?`
+      params.push(kind)
+    }
     const rows = this.db.prepare(`
-      SELECT t.*, COUNT(tv.video_id) AS video_count
+      SELECT t.*,
+        (SELECT COUNT(*) FROM topic_videos tv WHERE tv.topic_id = t.id) AS video_count,
+        (SELECT COUNT(*) FROM topic_documents td WHERE td.topic_id = t.id) AS doc_count
       FROM topics t
-      LEFT JOIN topic_videos tv ON tv.topic_id = t.id
-      GROUP BY t.id
+      ${where}
       ORDER BY t.updated_at DESC
-    `).all() as Array<Record<string, unknown>>
-    return rows.map(row => ({
-      id: String(row.id),
-      name: String(row.name),
-      description: String(row.description ?? ''),
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-      videoCount: Number(row.video_count ?? 0),
-    }))
+    `).all(...params) as Array<Record<string, unknown>>
+    return rows.map(row => this.mapTopicRow(row, true))
   }
 
   deleteTopic(id: string): boolean {
     const res = this.db.prepare('DELETE FROM topics WHERE id = ?').run(id)
     return Number(res.changes ?? 0) > 0
+  }
+
+  purgeEmptyTopics(kind?: TopicKind | 'topic'): number {
+    const cond = kind === 'topic'
+      ? `AND t.kind != 'learning'`
+      : kind
+        ? `AND t.kind = '${kind.replace(/[^a-z]/g, '')}'`
+        : ''
+    const res = this.db.prepare(`
+      DELETE FROM topics
+      WHERE id IN (
+        SELECT t.id FROM topics t
+        WHERE NOT EXISTS (SELECT 1 FROM topic_videos tv WHERE tv.topic_id = t.id)
+          AND NOT EXISTS (SELECT 1 FROM topic_documents td WHERE td.topic_id = t.id)
+          AND NOT EXISTS (SELECT 1 FROM learning_plans lp WHERE lp.topic_id = t.id)
+          ${cond}
+      )
+    `).run()
+    return Number(res.changes ?? 0)
   }
 
   addVideoToTopic(topicId: string, videoId: string, note = ''): void {
@@ -1801,9 +1934,32 @@ export class VideoKbRepository {
     this.db.prepare('UPDATE topics SET updated_at = ? WHERE id = ?').run(nowIso(), topicId)
   }
 
+  batchUpdateTopicVideos(topicId: string, addVideoIds: string[], removeVideoIds: string[]): void {
+    for (const vid of removeVideoIds) {
+      if (vid) this.db.prepare('DELETE FROM topic_videos WHERE topic_id = ? AND video_id = ?').run(topicId, vid)
+    }
+    for (const vid of addVideoIds) {
+      if (vid) this.addVideoToTopic(topicId, vid)
+    }
+    this.db.prepare('UPDATE topics SET updated_at = ? WHERE id = ?').run(nowIso(), topicId)
+  }
+
   removeVideoFromTopic(topicId: string, videoId: string): void {
     this.db.prepare('DELETE FROM topic_videos WHERE topic_id = ? AND video_id = ?').run(topicId, videoId)
     this.db.prepare('UPDATE topics SET updated_at = ? WHERE id = ?').run(nowIso(), topicId)
+  }
+
+  getTopicVideos(topicId: string): VideoRecord[] {
+    const rows = this.db.prepare(`
+      SELECT v.*, a.name AS account_name, c.name AS category_name
+      FROM videos v
+      JOIN accounts a ON a.id = v.account_id
+      JOIN categories c ON c.id = v.category_id
+      JOIN topic_videos tv ON tv.video_id = v.id
+      WHERE tv.topic_id = ?
+      ORDER BY tv.sort_order ASC, v.updated_at DESC
+    `).all(topicId) as Array<Record<string, unknown>>
+    return rows.map(r => this.attachTags(this.mapVideo(r)))
   }
 
   getTopicsForVideo(videoId: string): TopicRecord[] {
@@ -1813,13 +1969,582 @@ export class VideoKbRepository {
       WHERE tv.video_id = ?
       ORDER BY t.name ASC
     `).all(videoId) as Array<Record<string, unknown>>
-    return rows.map(row => ({
-      id: String(row.id),
-      name: String(row.name),
-      description: String(row.description ?? ''),
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
+    return rows.map(row => this.mapTopicRow(row, false))
+  }
+
+  getTopicGraphView(topicId: string): GraphView {
+    const topic = this.getTopicById(topicId)
+    if (!topic) return { nodes: [], edges: [] }
+    const videos = this.getTopicVideos(topicId)
+    const nodes = new Map<string, GraphView['nodes'][number]>()
+    const edges: GraphEdgeRecord[] = []
+    const seenEdge = new Set<string>()
+    const now = nowIso()
+    const pushEdge = (e: GraphEdgeRecord) => {
+      const key = `${e.sourceType}:${e.sourceId}|${e.targetType}:${e.targetId}|${e.relation}`
+      if (seenEdge.has(key)) return
+      seenEdge.add(key)
+      edges.push(e)
+    }
+
+    const topicNodeId = `category:${topic.id}`
+    nodes.set(topicNodeId, {
+      id: topicNodeId,
+      nodeType: 'category',
+      label: topic.name,
+      meta: { topicId: topic.id, kind: topic.kind, goal: topic.goal, subLabel: topic.kind === 'learning' ? '学习课程' : '专题中心' },
+    })
+
+    const videoIdSet = new Set(videos.map(v => v.id))
+    const entityIds = new Set<string>()
+
+    for (const v of videos) {
+      const vNodeId = `video:${v.id}`
+      nodes.set(vNodeId, {
+        id: vNodeId,
+        nodeType: 'video',
+        label: v.title,
+        meta: { videoId: v.id, platform: v.platform, summary: v.summary.slice(0, 140), qualityScore: v.qualityScore },
+      })
+      pushEdge({
+        id: `e-topic-${topic.id}-${v.id}`,
+        sourceType: 'category',
+        sourceId: topic.id,
+        relation: 'COVERS',
+        targetType: 'video',
+        targetId: v.id,
+        aspect: '',
+        partOrder: null,
+        note: '包含',
+        weight: 1,
+        createdAt: now,
+      })
+
+      const ents = this.getEntitiesForVideo(v.id)
+      for (const { entity: ent } of ents) {
+        entityIds.add(ent.id)
+        const eNodeId = `entity:${ent.id}`
+        if (!nodes.has(eNodeId)) {
+          nodes.set(eNodeId, {
+            id: eNodeId,
+            nodeType: 'entity',
+            label: ent.name,
+            meta: {
+              entityId: ent.id,
+              kind: ent.kind,
+              canonicalUrl: ent.canonicalUrl,
+              repoFullName: ent.repoFullName,
+              description: ent.description,
+            },
+          })
+        }
+        pushEdge({
+          id: `e-v-ent-${v.id}-${ent.id}`,
+          sourceType: 'video',
+          sourceId: v.id,
+          relation: 'COVERS',
+          targetType: 'entity',
+          targetId: ent.id,
+          aspect: '',
+          partOrder: null,
+          note: '涉及',
+          weight: 1,
+          createdAt: now,
+        })
+      }
+    }
+
+    if (entityIds.size > 1) {
+      const entRows = this.db.prepare(`
+        SELECT id, source_type, source_id, target_type, target_id, relation, aspect, part_order, note, weight, created_at
+        FROM graph_edges
+        WHERE source_type = 'entity' AND target_type = 'entity'
+      `).all() as Array<Record<string, unknown>>
+      for (const r of entRows) {
+        const sId = String(r.source_id)
+        const dId = String(r.target_id)
+        if (!entityIds.has(sId) || !entityIds.has(dId)) continue
+        pushEdge({
+          id: String(r.id),
+          sourceType: 'entity',
+          sourceId: sId,
+          relation: String(r.relation) as GraphRelation,
+          targetType: 'entity',
+          targetId: dId,
+          aspect: String(r.aspect ?? ''),
+          partOrder: r.part_order != null ? Number(r.part_order) : null,
+          note: String(r.note ?? ''),
+          weight: Number(r.weight ?? 1),
+          createdAt: String(r.created_at ?? now),
+        })
+      }
+    }
+
+    if (videoIdSet.size > 1) {
+      const vRows = this.db.prepare(`
+        SELECT id, source_id, target_id, relation, aspect, part_order, note, weight, created_at
+        FROM graph_edges
+        WHERE source_type = 'video' AND target_type = 'video'
+      `).all() as Array<Record<string, unknown>>
+      for (const r of vRows) {
+        const sId = String(r.source_id)
+        const dId = String(r.target_id)
+        if (!videoIdSet.has(sId) || !videoIdSet.has(dId)) continue
+        pushEdge({
+          id: String(r.id),
+          sourceType: 'video',
+          sourceId: sId,
+          relation: String(r.relation) as GraphRelation,
+          targetType: 'video',
+          targetId: dId,
+          aspect: String(r.aspect ?? ''),
+          partOrder: r.part_order != null ? Number(r.part_order) : null,
+          note: String(r.note ?? ''),
+          weight: Number(r.weight ?? 1),
+          createdAt: String(r.created_at ?? now),
+        })
+      }
+    }
+
+    return { nodes: Array.from(nodes.values()), edges }
+  }
+
+  getTopicMindMap(topicId: string): MindMapNode | null {
+    const topic = this.getTopicById(topicId)
+    if (!topic) return null
+    const videos = this.getTopicVideos(topicId)
+    const children: MindMapNode[] = []
+
+    if (topic.mindmap) {
+      children.push({
+        id: `mm-imported-${topic.id}`,
+        label: `🧠 导入导图：${topic.mindmap.label}`,
+        kind: 'topic',
+        children: topic.mindmap.children ?? [],
+      })
+    }
+
+    const byCat = new Map<string, VideoRecord[]>()
+    for (const v of videos) {
+      const catName = v.categoryName || '综合知识'
+      const arr = byCat.get(catName) ?? []
+      arr.push(v)
+      byCat.set(catName, arr)
+    }
+
+    for (const [catName, list] of byCat.entries()) {
+      children.push({
+        id: `mm-cat-${slugify(catName)}-${children.length}`,
+        label: `${catName} (${list.length})`,
+        kind: 'category',
+        children: list.map(v => ({
+          id: `mm-v-${v.id}`,
+          label: v.title,
+          kind: 'video' as const,
+          meta: { videoId: v.id },
+          children: (v.keyPoints ?? []).slice(0, 4).map((kp, idx) => ({
+            id: `mm-kp-${v.id}-${idx}`,
+            label: kp.length > 48 ? `${kp.slice(0, 47)}…` : kp,
+            kind: 'point' as const,
+            children: [],
+          })),
+        })),
+      })
+    }
+
+    if (topic.breadthRadar && topic.breadthRadar.gaps.length > 0) {
+      children.push({
+        id: `mm-gaps-${topic.id}`,
+        label: `🔭 待补齐知识盲区 (${topic.breadthRadar.gaps.length})`,
+        kind: 'category',
+        children: topic.breadthRadar.gaps.map((g, i) => ({
+          id: `mm-gap-${topic.id}-${i}`,
+          label: `[${g.priority.toUpperCase()}] ${g.title}`,
+          kind: 'point' as const,
+          children: [],
+        })),
+      })
+    }
+
+    return {
+      id: `mm-topic-${topic.id}`,
+      label: topic.name,
+      kind: 'root',
+      children,
+    }
+  }
+
+  // ==================== Topic Documents ====================
+
+  listTopicDocuments(topicId: string): TopicDocumentRecord[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM topic_documents WHERE topic_id = ? ORDER BY updated_at DESC
+    `).all(topicId) as Array<Record<string, unknown>>
+    return rows.map(r => ({
+      id: String(r.id),
+      topicId: String(r.topic_id),
+      docKind: (String(r.doc_kind || 'analysis') as TopicDocumentKind),
+      title: String(r.title),
+      markdownContent: String(r.markdown_content ?? ''),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
     }))
+  }
+
+  getTopicDocumentById(docId: string): TopicDocumentRecord | null {
+    const r = this.db.prepare('SELECT * FROM topic_documents WHERE id = ?').get(docId) as Record<string, unknown> | undefined
+    if (!r) return null
+    return {
+      id: String(r.id),
+      topicId: String(r.topic_id),
+      docKind: (String(r.doc_kind || 'analysis') as TopicDocumentKind),
+      title: String(r.title),
+      markdownContent: String(r.markdown_content ?? ''),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }
+  }
+
+  createTopicDocument(input: {
+    topicId: string
+    docKind: TopicDocumentKind
+    title: string
+    markdownContent: string
+  }): TopicDocumentRecord {
+    const id = `tdoc-${crypto.randomBytes(6).toString('hex')}`
+    const now = nowIso()
+    this.db.prepare(`
+      INSERT INTO topic_documents (id, topic_id, doc_kind, title, markdown_content, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, input.topicId, input.docKind, input.title.trim(), input.markdownContent, now, now)
+    this.db.prepare('UPDATE topics SET updated_at = ? WHERE id = ?').run(now, input.topicId)
+    return this.getTopicDocumentById(id)!
+  }
+
+  updateTopicDocument(docId: string, patch: { title?: string; markdownContent?: string }): TopicDocumentRecord | null {
+    const existing = this.getTopicDocumentById(docId)
+    if (!existing) return null
+    const now = nowIso()
+    this.db.prepare(`
+      UPDATE topic_documents SET title = ?, markdown_content = ?, updated_at = ? WHERE id = ?
+    `).run(
+      patch.title !== undefined ? patch.title.trim() || existing.title : existing.title,
+      patch.markdownContent !== undefined ? patch.markdownContent : existing.markdownContent,
+      now,
+      docId,
+    )
+    this.db.prepare('UPDATE topics SET updated_at = ? WHERE id = ?').run(now, existing.topicId)
+    return this.getTopicDocumentById(docId)
+  }
+
+  deleteTopicDocument(docId: string): boolean {
+    const res = this.db.prepare('DELETE FROM topic_documents WHERE id = ?').run(docId)
+    return Number(res.changes ?? 0) > 0
+  }
+
+  searchTopicDocuments(query: string, limit = 2): Array<{
+    id: string
+    topicId: string
+    topicName: string
+    docKind: TopicDocumentKind
+    title: string
+    excerpt: string
+  }> {
+    const qLower = query.trim().toLowerCase()
+    if (!qLower) return []
+    const tokens = qLower.split(/\s+/).filter(t => t.length >= 2)
+    const rows = this.db.prepare(`
+      SELECT td.*, t.name AS topic_name
+      FROM topic_documents td
+      JOIN topics t ON t.id = td.topic_id
+      ORDER BY td.updated_at DESC
+      LIMIT 40
+    `).all() as Array<Record<string, unknown>>
+    const matched: Array<{
+      id: string
+      topicId: string
+      topicName: string
+      docKind: TopicDocumentKind
+      title: string
+      excerpt: string
+    }> = []
+    for (const r of rows) {
+      const hay = `${String(r.topic_name ?? '')} ${String(r.title ?? '')} ${String(r.markdown_content ?? '').slice(0, 600)}`.toLowerCase()
+      const hit = tokens.some(tok => hay.includes(tok)) || (qLower.length >= 2 && hay.includes(qLower.slice(0, 6)))
+      if (!hit) continue
+      matched.push({
+        id: String(r.id),
+        topicId: String(r.topic_id),
+        topicName: String(r.topic_name ?? ''),
+        docKind: String(r.doc_kind || 'analysis') as TopicDocumentKind,
+        title: String(r.title),
+        excerpt: String(r.markdown_content ?? '').replace(/^#.*$/gm, '').trim().slice(0, 150),
+      })
+      if (matched.length >= limit) break
+    }
+    return matched
+  }
+
+  // ==================== Learning Plans & Exams ====================
+
+  getLearningPlan(topicId: string): LearningPlanRecord | null {
+    const row = this.db.prepare('SELECT * FROM learning_plans WHERE topic_id = ?').get(topicId) as Record<string, unknown> | undefined
+    if (!row) return null
+    return {
+      topicId: String(row.topic_id),
+      targetDays: Number(row.target_days ?? 7),
+      dailyMinutes: Number(row.daily_minutes ?? 30),
+      goal: String(row.goal ?? ''),
+      steps: safeJsonParse<LearningPlanStep[]>(String(row.steps_json ?? '[]'), []),
+      updatedAt: String(row.updated_at),
+    }
+  }
+
+  upsertLearningPlan(plan: Omit<LearningPlanRecord, 'updatedAt'>): LearningPlanRecord {
+    const now = nowIso()
+    this.db.prepare(`
+      INSERT INTO learning_plans (topic_id, target_days, daily_minutes, goal, steps_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(topic_id) DO UPDATE SET
+        target_days = excluded.target_days,
+        daily_minutes = excluded.daily_minutes,
+        goal = excluded.goal,
+        steps_json = excluded.steps_json,
+        updated_at = excluded.updated_at
+    `).run(plan.topicId, plan.targetDays, plan.dailyMinutes, plan.goal, JSON.stringify(plan.steps), now)
+    this.db.prepare('UPDATE topics SET updated_at = ? WHERE id = ?').run(now, plan.topicId)
+    return this.getLearningPlan(plan.topicId)!
+  }
+
+  toggleLearningPlanStep(topicId: string, stepId: string, completed: boolean): LearningPlanRecord | null {
+    const plan = this.getLearningPlan(topicId)
+    if (!plan) return null
+    const now = nowIso()
+    const nextSteps = plan.steps.map(s => (
+      s.id === stepId
+        ? { ...s, completed, completedAt: completed ? now : null }
+        : s
+    ))
+    return this.upsertLearningPlan({ ...plan, steps: nextSteps })
+  }
+
+  listActiveLearningTodayTasks(limit = 3): Array<{
+    topicId: string
+    topicName: string
+    stepId: string
+    phase: string
+    title: string
+    estimatedMinutes: number
+    progressPct: number
+  }> {
+    const rows = this.db.prepare(`
+      SELECT lp.*, t.name AS topic_name
+      FROM learning_plans lp
+      JOIN topics t ON t.id = lp.topic_id
+      WHERE t.kind = 'learning'
+      ORDER BY lp.updated_at DESC
+    `).all() as Array<Record<string, unknown>>
+    const tasks: Array<{
+      topicId: string
+      topicName: string
+      stepId: string
+      phase: string
+      title: string
+      estimatedMinutes: number
+      progressPct: number
+    }> = []
+    for (const r of rows) {
+      const steps = safeJsonParse<LearningPlanStep[]>(String(r.steps_json ?? '[]'), [])
+      if (steps.length === 0) continue
+      const nextStep = steps.find(s => !s.completed)
+      if (!nextStep) continue
+      const done = steps.filter(s => s.completed).length
+      tasks.push({
+        topicId: String(r.topic_id),
+        topicName: String(r.topic_name ?? ''),
+        stepId: nextStep.id,
+        phase: nextStep.phase,
+        title: nextStep.title,
+        estimatedMinutes: nextStep.estimatedMinutes,
+        progressPct: Math.round((done / steps.length) * 100),
+      })
+      if (tasks.length >= limit) break
+    }
+    return tasks
+  }
+
+  private mapLearningExamRow(row: Record<string, unknown>): LearningExamRecord {
+    return {
+      id: String(row.id),
+      topicId: String(row.topic_id),
+      title: String(row.title),
+      difficulty: String(row.difficulty || 'intermediate') as ExamDifficulty,
+      scopeLabel: String(row.scope_label || '全课程'),
+      questions: safeJsonParse<LearningExamQuestion[]>(String(row.questions_json ?? '[]'), []),
+      answers: safeJsonParse<Record<string, string>>(String(row.answers_json ?? '{}'), {}),
+      grading: safeJsonParse<LearningExamGradingItem[]>(String(row.grading_json ?? '[]'), []),
+      weakPoints: safeJsonParse<string[]>(String(row.weak_points_json ?? '[]'), []),
+      score: Number(row.score ?? 0),
+      maxScore: Number(row.max_score ?? 100),
+      status: String(row.status) === 'graded' ? 'graded' : 'pending',
+      createdAt: String(row.created_at),
+      gradedAt: row.graded_at ? String(row.graded_at) : null,
+    }
+  }
+
+  listLearningExams(topicId: string): LearningExamRecord[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM learning_exams WHERE topic_id = ? ORDER BY created_at DESC
+    `).all(topicId) as Array<Record<string, unknown>>
+    return rows.map(r => this.mapLearningExamRow(r))
+  }
+
+  getLearningExamById(examId: string): LearningExamRecord | null {
+    const row = this.db.prepare('SELECT * FROM learning_exams WHERE id = ?').get(examId) as Record<string, unknown> | undefined
+    return row ? this.mapLearningExamRow(row) : null
+  }
+
+  createLearningExam(input: {
+    topicId: string
+    title: string
+    difficulty: ExamDifficulty
+    scopeLabel: string
+    questions: LearningExamQuestion[]
+  }): LearningExamRecord {
+    const id = `exam-${crypto.randomBytes(6).toString('hex')}`
+    const now = nowIso()
+    const maxScore = input.questions.reduce((acc, q) => acc + (q.points || 10), 0)
+    this.db.prepare(`
+      INSERT INTO learning_exams (id, topic_id, title, difficulty, scope_label, questions_json, answers_json, grading_json, weak_points_json, score, max_score, status, created_at, graded_at)
+      VALUES (?, ?, ?, ?, ?, ?, '{}', '[]', '[]', 0, ?, 'pending', ?, NULL)
+    `).run(id, input.topicId, input.title, input.difficulty, input.scopeLabel, JSON.stringify(input.questions), maxScore, now)
+    return this.getLearningExamById(id)!
+  }
+
+  updateLearningExamGrading(
+    examId: string,
+    answers: Record<string, string>,
+    grading: LearningExamGradingItem[],
+    score: number,
+    maxScore: number,
+    weakPoints: string[],
+  ): LearningExamRecord | null {
+    const now = nowIso()
+    this.db.prepare(`
+      UPDATE learning_exams
+      SET answers_json = ?, grading_json = ?, score = ?, max_score = ?, weak_points_json = ?, status = 'graded', graded_at = ?
+      WHERE id = ?
+    `).run(JSON.stringify(answers), JSON.stringify(grading), score, maxScore, JSON.stringify(weakPoints), now, examId)
+    return this.getLearningExamById(examId)
+  }
+
+  listWrongQuestions(topicId: string): LearningWrongQuestion[] {
+    const exams = this.listLearningExams(topicId).filter(e => e.status === 'graded')
+    const result: LearningWrongQuestion[] = []
+    for (const exam of exams) {
+      const qMap = new Map(exam.questions.map(q => [q.id, q]))
+      for (const g of exam.grading) {
+        if (g.correct) continue
+        const q = qMap.get(g.questionId)
+        if (!q) continue
+        const sourceVideo = q.sourceVideoId ? this.getVideoById(q.sourceVideoId) : null
+        result.push({
+          examId: exam.id,
+          examTitle: exam.title,
+          questionId: q.id,
+          type: q.type,
+          prompt: q.prompt,
+          options: q.options,
+          userAnswer: g.userAnswer,
+          correctAnswer: q.correctAnswer,
+          explanation: q.explanation,
+          feedback: g.feedback,
+          knowledgePoint: q.knowledgePoint,
+          sourceVideoId: q.sourceVideoId ?? null,
+          sourceVideoTitle: sourceVideo?.title ?? null,
+          score: g.score,
+          maxScore: g.maxScore,
+          mastered: Boolean(g.mastered),
+          gradedAt: exam.gradedAt ?? exam.createdAt,
+        })
+      }
+    }
+    return result
+  }
+
+  markWrongQuestionMastered(examId: string, questionId: string, mastered: boolean): LearningExamRecord | null {
+    const exam = this.getLearningExamById(examId)
+    if (!exam) return null
+    const nextGrading = exam.grading.map(g => (
+      g.questionId === questionId ? { ...g, mastered } : g
+    ))
+    this.db.prepare('UPDATE learning_exams SET grading_json = ? WHERE id = ?').run(JSON.stringify(nextGrading), examId)
+    return this.getLearningExamById(examId)
+  }
+
+  getLearningOverviewStats(topicId: string): LearningOverviewStats {
+    const plan = this.getLearningPlan(topicId)
+    const totalSteps = plan?.steps.length ?? 0
+    const completedSteps = plan?.steps.filter(s => s.completed).length ?? 0
+    const progressPct = totalSteps > 0 ? Math.round((completedSteps / totalSteps) * 100) : 0
+    const exams = this.listLearningExams(topicId).filter(e => e.status === 'graded')
+    const pcts = exams.map(e => (e.maxScore > 0 ? Math.round((e.score / e.maxScore) * 100) : 0))
+    const latestScorePct = pcts.length > 0 ? pcts[0]! : null
+    const avgScorePct = pcts.length > 0 ? Math.round(pcts.reduce((a, b) => a + b, 0) / pcts.length) : null
+    const unmasteredWrongCount = this.listWrongQuestions(topicId).filter(w => !w.mastered).length
+    return { totalSteps, completedSteps, progressPct, examCount: exams.length, latestScorePct, avgScorePct, unmasteredWrongCount }
+  }
+
+  searchLearningHints(query: string, limit = 2): Array<{
+    kind: 'wrong-question' | 'learning-step'
+    topicId: string
+    topicName: string
+    title: string
+    detail: string
+  }> {
+    const qLower = query.trim().toLowerCase()
+    if (!qLower) return []
+    const tokens = qLower.split(/\s+/).filter(t => t.length >= 2)
+    const hits: Array<{
+      kind: 'wrong-question' | 'learning-step'
+      topicId: string
+      topicName: string
+      title: string
+      detail: string
+    }> = []
+    const courses = this.listTopics({ kind: 'learning' })
+    for (const c of courses) {
+      const wrongs = this.listWrongQuestions(c.id).filter(w => !w.mastered)
+      for (const w of wrongs) {
+        const hay = `${c.name} ${w.knowledgePoint} ${w.prompt}`.toLowerCase()
+        if (tokens.some(t => hay.includes(t)) || hay.includes(qLower.slice(0, 6))) {
+          hits.push({
+            kind: 'wrong-question',
+            topicId: c.id,
+            topicName: c.name,
+            title: `错题回看：${w.knowledgePoint}`,
+            detail: w.prompt.slice(0, 120),
+          })
+          if (hits.length >= limit) return hits
+        }
+      }
+      const plan = this.getLearningPlan(c.id)
+      const nextStep = plan?.steps.find(s => !s.completed)
+      if (nextStep) {
+        const hay = `${c.name} ${nextStep.phase} ${nextStep.title} ${nextStep.objective}`.toLowerCase()
+        if (tokens.some(t => hay.includes(t)) || hay.includes(qLower.slice(0, 6))) {
+          hits.push({
+            kind: 'learning-step',
+            topicId: c.id,
+            topicName: c.name,
+            title: `待学任务：${nextStep.title}`,
+            detail: `${nextStep.phase} · 预计 ${nextStep.estimatedMinutes} 分钟`,
+          })
+          if (hits.length >= limit) return hits
+        }
+      }
+    }
+    return hits
   }
 
   getSetting<T>(key: string): T | null {

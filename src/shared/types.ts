@@ -1,4 +1,4 @@
-export type Platform = 'douyin' | 'bilibili' | 'xiaohongshu' | 'zhihu' | 'web' | 'local' | 'image'
+export type Platform = 'douyin' | 'bilibili' | 'xiaohongshu' | 'zhihu' | 'web' | 'local' | 'image' | 'note'
 export type CaptureMode = 'hybrid' | 'scrcpy-only' | 'direct-url' | 'local-upload' | 'image-upload'
 export type AnalysisMode = 'audio-visual' | 'visual-only' | 'auto'
 export type VideoStatus = 'collected' | 'analyzed' | 'failed'
@@ -302,13 +302,143 @@ export interface SearchRequest {
   limit?: number
 }
 
+export type TopicKind = 'product' | 'industry' | 'tech' | 'learning'
+export type TopicDocumentKind = 'analysis' | 'prd' | 'design' | 'brief'
+
+export interface TopicBreadthRadar {
+  updatedAt: string
+  summary: string
+  landscape: Array<{ area: string; status: 'covered' | 'partial' | 'gap'; note: string }>
+  gaps: Array<{ title: string; rationale: string; priority: 'high' | 'medium' | 'low'; suggestedQuery: string }>
+  webRefs?: Array<{ title: string; url: string; snippet: string }>
+}
+
+export interface LearningOverviewStats {
+  totalSteps: number
+  completedSteps: number
+  progressPct: number
+  examCount: number
+  latestScorePct: number | null
+  avgScorePct: number | null
+  unmasteredWrongCount: number
+}
+
 export interface TopicRecord {
   id: string
   name: string
   description: string
+  kind: TopicKind
+  goal: string
+  autoExpand: boolean
+  lastExpandedAt: string | null
+  breadthRadar: TopicBreadthRadar | null
+  researchedTopics: string[]
+  mindmap: MindMapNode | null
   createdAt: string
   updatedAt: string
   videoCount?: number
+  docCount?: number
+  learningStats?: LearningOverviewStats
+}
+
+export interface TopicDocumentRecord {
+  id: string
+  topicId: string
+  docKind: TopicDocumentKind
+  title: string
+  markdownContent: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface LearningPlanStep {
+  id: string
+  phase: string
+  title: string
+  objective: string
+  estimatedMinutes: number
+  videoIds: string[]
+  actionTask: string
+  completed: boolean
+  completedAt?: string | null
+}
+
+export interface LearningPlanRecord {
+  topicId: string
+  targetDays: number
+  dailyMinutes: number
+  goal: string
+  steps: LearningPlanStep[]
+  updatedAt: string
+}
+
+export type ExamQuestionType = 'single_choice' | 'true_false' | 'short_answer'
+export type ExamDifficulty = 'basic' | 'intermediate' | 'practical'
+
+export interface LearningExamQuestion {
+  id: string
+  type: ExamQuestionType
+  prompt: string
+  options?: string[]
+  correctAnswer: string
+  explanation: string
+  knowledgePoint: string
+  sourceVideoId?: string | null
+  points: number
+}
+
+export interface LearningExamGradingItem {
+  questionId: string
+  userAnswer: string
+  correct: boolean
+  score: number
+  maxScore: number
+  feedback: string
+  mastered?: boolean
+}
+
+export interface LearningExamRecord {
+  id: string
+  topicId: string
+  title: string
+  difficulty: ExamDifficulty
+  scopeLabel: string
+  questions: LearningExamQuestion[]
+  answers: Record<string, string>
+  grading: LearningExamGradingItem[]
+  score: number
+  maxScore: number
+  status: 'pending' | 'graded'
+  weakPoints: string[]
+  createdAt: string
+  gradedAt: string | null
+}
+
+export interface LearningWrongQuestion {
+  examId: string
+  examTitle: string
+  questionId: string
+  type: ExamQuestionType
+  prompt: string
+  options?: string[]
+  userAnswer: string
+  correctAnswer: string
+  explanation: string
+  feedback: string
+  knowledgePoint: string
+  sourceVideoId?: string | null
+  sourceVideoTitle?: string | null
+  score: number
+  maxScore: number
+  mastered: boolean
+  gradedAt: string
+}
+
+export interface GraphChatMessage {
+  role: 'user' | 'assistant'
+  content: string
+  useWeb?: boolean
+  createdAt?: string
 }
 
 export type SynthesisFormat = 'markdown' | 'pdf' | 'pptx'

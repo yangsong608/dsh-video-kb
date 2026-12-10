@@ -216,6 +216,46 @@ export class VideoKbDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_skills_status ON skills(status);
       CREATE INDEX IF NOT EXISTS idx_skills_category ON skills(category_id);
+
+      CREATE TABLE IF NOT EXISTS topic_documents (
+        id TEXT PRIMARY KEY,
+        topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+        doc_kind TEXT NOT NULL DEFAULT 'analysis',
+        title TEXT NOT NULL,
+        markdown_content TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_topic_documents_topic ON topic_documents(topic_id);
+
+      CREATE TABLE IF NOT EXISTS learning_plans (
+        topic_id TEXT PRIMARY KEY REFERENCES topics(id) ON DELETE CASCADE,
+        target_days INTEGER NOT NULL DEFAULT 7,
+        daily_minutes INTEGER NOT NULL DEFAULT 30,
+        goal TEXT NOT NULL DEFAULT '',
+        steps_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS learning_exams (
+        id TEXT PRIMARY KEY,
+        topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        difficulty TEXT NOT NULL DEFAULT 'intermediate',
+        scope_label TEXT NOT NULL DEFAULT '全课程',
+        questions_json TEXT NOT NULL DEFAULT '[]',
+        answers_json TEXT NOT NULL DEFAULT '{}',
+        grading_json TEXT NOT NULL DEFAULT '[]',
+        weak_points_json TEXT NOT NULL DEFAULT '[]',
+        score REAL NOT NULL DEFAULT 0,
+        max_score REAL NOT NULL DEFAULT 100,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL,
+        graded_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_learning_exams_topic ON learning_exams(topic_id);
     `)
     this.ensureMigrations()
   }
@@ -263,6 +303,29 @@ export class VideoKbDatabase {
     }
     if (!cols.includes('artifacts_json')) {
       this.db.exec(`ALTER TABLE videos ADD COLUMN artifacts_json TEXT NOT NULL DEFAULT '[]';`)
+    }
+
+    const topicCols = (this.db.prepare('PRAGMA table_info(topics)').all() as Array<{ name: string }>).map(c => c.name)
+    if (!topicCols.includes('kind')) {
+      this.db.exec(`ALTER TABLE topics ADD COLUMN kind TEXT NOT NULL DEFAULT 'product';`)
+    }
+    if (!topicCols.includes('goal')) {
+      this.db.exec(`ALTER TABLE topics ADD COLUMN goal TEXT NOT NULL DEFAULT '';`)
+    }
+    if (!topicCols.includes('auto_expand')) {
+      this.db.exec(`ALTER TABLE topics ADD COLUMN auto_expand INTEGER NOT NULL DEFAULT 0;`)
+    }
+    if (!topicCols.includes('last_expanded_at')) {
+      this.db.exec(`ALTER TABLE topics ADD COLUMN last_expanded_at TEXT;`)
+    }
+    if (!topicCols.includes('breadth_radar_json')) {
+      this.db.exec(`ALTER TABLE topics ADD COLUMN breadth_radar_json TEXT;`)
+    }
+    if (!topicCols.includes('researched_topics_json')) {
+      this.db.exec(`ALTER TABLE topics ADD COLUMN researched_topics_json TEXT NOT NULL DEFAULT '[]';`)
+    }
+    if (!topicCols.includes('mindmap_json')) {
+      this.db.exec(`ALTER TABLE topics ADD COLUMN mindmap_json TEXT;`)
     }
   }
 

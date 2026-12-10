@@ -388,6 +388,16 @@ export class MarkdownSync {
     return written
   }
 
+  syncTopicDocument(topicId: string, doc: { id: string; title: string; docKind: string; markdownContent: string }): string | null {
+    const topic = this.repo.getTopicById(topicId)
+    if (!topic) return null
+    const docsDir = path.join(this.vaultRoot, 'topics', safeFilename(topic.name), 'docs')
+    fs.mkdirSync(docsDir, { recursive: true })
+    const filePath = path.join(docsDir, `${safeFilename(doc.title)}.md`)
+    fs.writeFileSync(filePath, doc.markdownContent, 'utf8')
+    return filePath
+  }
+
   syncForVideo(videoId: string): { writtenFiles: string[] } {
     const writtenFiles: string[] = []
     const video = this.repo.getVideoById(videoId)

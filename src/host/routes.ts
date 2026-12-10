@@ -6,11 +6,15 @@ import { fail } from '../shared/errors.ts'
 import type {
   ConsolidationApplyInput,
   EntityKind,
+  ExamDifficulty,
+  GraphChatMessage,
   GraphLodMode,
   GraphNodeType,
   Platform,
   SkillStatus,
   SynthesisFormat,
+  TopicDocumentKind,
+  TopicKind,
 } from '../shared/types.ts'
 import type { VideoKbApplication } from './application.ts'
 
@@ -78,6 +82,31 @@ export function createHttpHandler(app: VideoKbApplication) {
           : '<h1>dsh-video-kb panel not found</h1>'
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
         res.end(html)
+        return
+      }
+
+      const assetMatch = pathname.match(/^\/assets\/(styles|js)\/([a-zA-Z0-9._-]+\.(css|js))$/)
+      if (method === 'GET' && assetMatch) {
+        const subDir = assetMatch[1]!
+        const assetFile = assetMatch[2]!
+        const ext = assetMatch[3]!
+        const here = path.dirname(fileURLToPath(import.meta.url))
+        const candidates = [
+          path.resolve(here, '../web', subDir, assetFile),
+          path.resolve(here, '../../src/web', subDir, assetFile),
+        ]
+        const found = candidates.find(p => fs.existsSync(p))
+        if (!found) {
+          sendJson(res, 404, { ok: false, error: `Asset ${subDir}/${assetFile} not found` })
+          return
+        }
+        const content = fs.readFileSync(found)
+        res.writeHead(200, {
+          'Content-Type': ext === 'css' ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8',
+          'Content-Length': content.byteLength,
+          'Cache-Control': 'no-cache',
+        })
+        res.end(content)
         return
       }
 
@@ -335,7 +364,17 @@ export function createHttpHandler(app: VideoKbApplication) {
       }
 
       if (method === 'GET' && pathname === '/topics') {
-        sendJson(res, 200, { ok: true, topics: app.repo.listTopics() })
+        const kindParam = urlObj.searchParams.get('kind') as (TopicKind | 'topic' | 'all' | null)
+        sendJson(res, 200, { ok: true, topics: app.repo.listTopics(kindParam ? { kind: kindParam } : undefined) })
+        return
+      }
+
+      if (method === 'POST' && pathname === '/topics/purge-empty') {
+        const body = await readJsonBody(req).catch(() => ({} as Record<string, unknown>))
+        const kRaw = typeof body.kind === 'string' ? body.kind : 'topic'
+        const kind = (kRaw === 'product' || kRaw === 'industry' || kRaw === 'tech' || kRaw === 'learning' || kRaw === 'topic') ? kRaw : 'topic'
+        const deleted = app.repo.purgeEmptyTopics(kind)
+        sendJson(res, 200, { ok: true, deleted })
         return
       }
 
@@ -344,10 +383,17 @@ export function createHttpHandler(app: VideoKbApplication) {
         if (typeof body.name !== 'string' || !body.name.trim()) {
           fail('INVALID_INPUT', '专题名称不能为空')
         }
+        const kindRaw = typeof body.kind === 'string' ? body.kind : undefined
+        const kind: TopicKind | undefined = (kindRaw === 'product' || kindRaw === 'industry' || kindRaw === 'tech' || kindRaw === 'learning')
+          ? kindRaw
+          : undefined
         const topic = app.repo.upsertTopic({
           id: typeof body.id === 'string' ? body.id : undefined,
           name: body.name,
           description: typeof body.description === 'string' ? body.description : '',
+          kind,
+          goal: typeof body.goal === 'string' ? body.goal : '',
+          autoExpand: body.autoExpand === true,
         })
         if (Array.isArray(body.videoIds)) {
           for (const vid of body.videoIds) {
@@ -356,6 +402,249 @@ export function createHttpHandler(app: VideoKbApplication) {
         }
         app.mdSync.syncTopicFolder(topic.id)
         sendJson(res, 200, { ok: true, topic: app.repo.getTopicById(topic.id) ?? topic })
+        return
+      }
+
+      // IMPORTANT: register /topics/:id/videos/batch BEFORE /topics/:id/videos(?:/:vid)?
+      const topicBatchMatch = pathname.match(/^\/topics\/([^/]+)\/videos\/batch$/)
+      if (method === 'POST' && topicBatchMatch) {
+        const topicId = decodeURIComponent(topicBatchMatch[1]!)
+        const body = await readJsonBody(req)
+        const addIds = Array.isArray(body.addVideoIds) ? body.addVideoIds.filter((v): v is string => typeof v === 'string') : []
+        const removeIds = Array.isArray(body.removeVideoIds) ? body.removeVideoIds.filter((v): v is string => typeof v === 'string') : []
+        app.repo.batchUpdateTopicVideos(topicId, addIds, removeIds)
+        app.mdSync.syncTopicFolder(topicId)
+        sendJson(res, 200, { ok: true, topic: app.repo.getTopicById(topicId), videos: app.repo.getTopicVideos(topicId) })
+        return
+      }
+
+      const topicWorkspaceMatch = pathname.match(/^\/topics\/([^/]+)\/workspace$/)
+      if (method === 'GET' && topicWorkspaceMatch) {
+        const topicId = decodeURIComponent(topicWorkspaceMatch[1]!)
+        const topic = app.repo.getTopicById(topicId)
+        if (!topic) {
+          sendJson(res, 404, { ok: false, error: '专题/课程不存在' })
+          return
+        }
+        const videos = app.repo.getTopicVideos(topicId)
+        const graph = app.repo.getTopicGraphView(topicId)
+        const mindmap = app.repo.getTopicMindMap(topicId)
+        const documents = app.repo.listTopicDocuments(topicId)
+        const plan = topic.kind === 'learning' ? app.repo.getLearningPlan(topicId) : null
+        const exams = topic.kind === 'learning' ? app.repo.listLearningExams(topicId) : []
+        const wrongQuestions = topic.kind === 'learning' ? app.repo.listWrongQuestions(topicId) : []
+        sendJson(res, 200, { ok: true, topic, videos, graph, mindmap, documents, plan, exams, wrongQuestions })
+        return
+      }
+
+      const topicImportMatch = pathname.match(/^\/topics\/([^/]+)\/import-note$/)
+      if (method === 'POST' && topicImportMatch) {
+        const topicId = decodeURIComponent(topicImportMatch[1]!)
+        const body = await readJsonBody(req)
+        const result = app.importNoteOrMindMapToTopic(topicId, {
+          filename: typeof body.filename === 'string' ? body.filename : undefined,
+          title: typeof body.title === 'string' ? body.title : undefined,
+          contentText: typeof body.contentText === 'string' ? body.contentText : undefined,
+          contentBase64: typeof body.contentBase64 === 'string' ? body.contentBase64 : undefined,
+          saveAsTopicMindMap: body.saveAsTopicMindMap === true,
+        })
+        sendJson(res, 200, { ok: true, video: result.video, format: result.parsed.format, mindmap: result.parsed.mindmap })
+        return
+      }
+
+      const topicBreadthMatch = pathname.match(/^\/topics\/([^/]+)\/expand-breadth$/)
+      if (method === 'POST' && topicBreadthMatch) {
+        const topicId = decodeURIComponent(topicBreadthMatch[1]!)
+        const body = await readJsonBody(req)
+        const radar = await app.directionResearcher.expandBreadth(topicId, body.includeWeb !== false)
+        sendJson(res, 200, { ok: true, radar, topic: app.repo.getTopicById(topicId) })
+        return
+      }
+
+      const topicDepthMatch = pathname.match(/^\/topics\/([^/]+)\/expand-depth$/)
+      if (method === 'POST' && topicDepthMatch) {
+        const topicId = decodeURIComponent(topicDepthMatch[1]!)
+        const body = await readJsonBody(req)
+        const focusTopic = typeof body.focusTopic === 'string' ? body.focusTopic : ''
+        const video = await app.directionResearcher.expandDepth(topicId, focusTopic, body.includeWeb !== false)
+        sendJson(res, 200, { ok: true, video, topic: app.repo.getTopicById(topicId) })
+        return
+      }
+
+      const topicCloneMatch = pathname.match(/^\/topics\/([^/]+)\/clone-to-kind$/)
+      if (method === 'POST' && topicCloneMatch) {
+        const topicId = decodeURIComponent(topicCloneMatch[1]!)
+        const body = await readJsonBody(req)
+        const targetKindRaw = String(body.targetKind ?? 'learning')
+        const targetKind: TopicKind = (targetKindRaw === 'product' || targetKindRaw === 'industry' || targetKindRaw === 'tech' || targetKindRaw === 'learning')
+          ? targetKindRaw
+          : 'learning'
+        const created = app.cloneTopicToKind(topicId, targetKind, typeof body.name === 'string' ? body.name : undefined)
+        sendJson(res, 200, { ok: true, topic: created })
+        return
+      }
+
+      const topicDocExportMatch = pathname.match(/^\/topics\/([^/]+)\/documents\/([^/]+)\/export$/)
+      if (method === 'POST' && topicDocExportMatch) {
+        const docId = decodeURIComponent(topicDocExportMatch[2]!)
+        const body = await readJsonBody(req)
+        const fmt = (body.format === 'pdf' || body.format === 'pptx' || body.format === 'markdown')
+          ? (body.format as SynthesisFormat)
+          : 'markdown'
+        const exported = await app.directionResearcher.exportTopicDocument(docId, fmt)
+        sendJson(res, 200, { ok: true, ...exported })
+        return
+      }
+
+      const topicDocItemMatch = pathname.match(/^\/topics\/([^/]+)\/documents\/([^/]+)$/)
+      if (topicDocItemMatch) {
+        const topicId = decodeURIComponent(topicDocItemMatch[1]!)
+        const docId = decodeURIComponent(topicDocItemMatch[2]!)
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req)
+          const updated = app.repo.updateTopicDocument(docId, {
+            title: typeof body.title === 'string' ? body.title : undefined,
+            markdownContent: typeof body.markdownContent === 'string' ? body.markdownContent : undefined,
+          })
+          if (!updated) {
+            sendJson(res, 404, { ok: false, error: '文档不存在' })
+            return
+          }
+          app.mdSync.syncTopicDocument(topicId, updated)
+          sendJson(res, 200, { ok: true, document: updated })
+          return
+        }
+        if (method === 'DELETE') {
+          const deleted = app.repo.deleteTopicDocument(docId)
+          sendJson(res, deleted ? 200 : 404, { ok: deleted, deleted, docId })
+          return
+        }
+      }
+
+      const topicDocsGenMatch = pathname.match(/^\/topics\/([^/]+)\/documents\/generate$/)
+      if (method === 'POST' && topicDocsGenMatch) {
+        const topicId = decodeURIComponent(topicDocsGenMatch[1]!)
+        const body = await readJsonBody(req)
+        const dkRaw = String(body.docKind ?? 'analysis')
+        const docKind: TopicDocumentKind = (dkRaw === 'analysis' || dkRaw === 'prd' || dkRaw === 'design' || dkRaw === 'brief')
+          ? dkRaw
+          : 'analysis'
+        const doc = await app.directionResearcher.generateTopicDocument(
+          topicId,
+          docKind,
+          typeof body.customPrompt === 'string' ? body.customPrompt : undefined,
+        )
+        sendJson(res, 200, { ok: true, document: doc })
+        return
+      }
+
+      const topicDocsListMatch = pathname.match(/^\/topics\/([^/]+)\/documents$/)
+      if (method === 'GET' && topicDocsListMatch) {
+        const topicId = decodeURIComponent(topicDocsListMatch[1]!)
+        sendJson(res, 200, { ok: true, documents: app.repo.listTopicDocuments(topicId) })
+        return
+      }
+
+      // ── 学习库（学习计划 / 考试 / 错题本） ──────────────────────────────
+      const learnPlanGenMatch = pathname.match(/^\/learning\/([^/]+)\/plan\/generate$/)
+      if (method === 'POST' && learnPlanGenMatch) {
+        const topicId = decodeURIComponent(learnPlanGenMatch[1]!)
+        const body = await readJsonBody(req)
+        const plan = await app.learningService.generatePlan(topicId, {
+          targetDays: typeof body.targetDays === 'number' ? body.targetDays : Number(body.targetDays) || 7,
+          dailyMinutes: typeof body.dailyMinutes === 'number' ? body.dailyMinutes : Number(body.dailyMinutes) || 30,
+          goal: typeof body.goal === 'string' ? body.goal : undefined,
+        })
+        sendJson(res, 200, { ok: true, plan, stats: app.repo.getLearningOverviewStats(topicId) })
+        return
+      }
+
+      const learnPlanStepMatch = pathname.match(/^\/learning\/([^/]+)\/plan\/steps\/([^/]+)$/)
+      if (method === 'PATCH' && learnPlanStepMatch) {
+        const topicId = decodeURIComponent(learnPlanStepMatch[1]!)
+        const stepId = decodeURIComponent(learnPlanStepMatch[2]!)
+        const body = await readJsonBody(req)
+        const plan = app.repo.toggleLearningPlanStep(topicId, stepId, body.completed === true)
+        if (!plan) {
+          sendJson(res, 404, { ok: false, error: '学习计划不存在' })
+          return
+        }
+        sendJson(res, 200, { ok: true, plan, stats: app.repo.getLearningOverviewStats(topicId) })
+        return
+      }
+
+      const learnPlanGetMatch = pathname.match(/^\/learning\/([^/]+)\/plan$/)
+      if (method === 'GET' && learnPlanGetMatch) {
+        const topicId = decodeURIComponent(learnPlanGetMatch[1]!)
+        sendJson(res, 200, { ok: true, plan: app.repo.getLearningPlan(topicId), stats: app.repo.getLearningOverviewStats(topicId) })
+        return
+      }
+
+      const learnExamGenMatch = pathname.match(/^\/learning\/([^/]+)\/exams\/generate$/)
+      if (method === 'POST' && learnExamGenMatch) {
+        const topicId = decodeURIComponent(learnExamGenMatch[1]!)
+        const body = await readJsonBody(req)
+        const diffRaw = String(body.difficulty ?? 'intermediate')
+        const difficulty: ExamDifficulty = (diffRaw === 'basic' || diffRaw === 'intermediate' || diffRaw === 'practical')
+          ? diffRaw
+          : 'intermediate'
+        const exam = await app.learningService.generateExam(topicId, {
+          count: typeof body.count === 'number' ? body.count : Number(body.count) || 6,
+          difficulty,
+          stepId: typeof body.stepId === 'string' && body.stepId ? body.stepId : undefined,
+          wrongOnly: body.wrongOnly === true,
+        })
+        sendJson(res, 200, { ok: true, exam })
+        return
+      }
+
+      const learnExamListMatch = pathname.match(/^\/learning\/([^/]+)\/exams$/)
+      if (method === 'GET' && learnExamListMatch) {
+        const topicId = decodeURIComponent(learnExamListMatch[1]!)
+        sendJson(res, 200, { ok: true, exams: app.repo.listLearningExams(topicId) })
+        return
+      }
+
+      const learnExamSubmitMatch = pathname.match(/^\/learning\/exams\/([^/]+)\/submit$/)
+      if (method === 'POST' && learnExamSubmitMatch) {
+        const examId = decodeURIComponent(learnExamSubmitMatch[1]!)
+        const body = await readJsonBody(req)
+        const answers = (body.answers && typeof body.answers === 'object')
+          ? (body.answers as Record<string, string>)
+          : {}
+        const exam = await app.learningService.submitAndGradeExam(examId, answers)
+        sendJson(res, 200, {
+          ok: true,
+          exam,
+          stats: app.repo.getLearningOverviewStats(exam.topicId),
+          wrongQuestions: app.repo.listWrongQuestions(exam.topicId),
+        })
+        return
+      }
+
+      const learnWrongMasterMatch = pathname.match(/^\/learning\/exams\/([^/]+)\/wrong\/([^/]+)\/master$/)
+      if (method === 'POST' && learnWrongMasterMatch) {
+        const examId = decodeURIComponent(learnWrongMasterMatch[1]!)
+        const questionId = decodeURIComponent(learnWrongMasterMatch[2]!)
+        const body = await readJsonBody(req)
+        const exam = app.repo.markWrongQuestionMastered(examId, questionId, body.mastered !== false)
+        if (!exam) {
+          sendJson(res, 404, { ok: false, error: '试卷不存在' })
+          return
+        }
+        sendJson(res, 200, {
+          ok: true,
+          exam,
+          stats: app.repo.getLearningOverviewStats(exam.topicId),
+          wrongQuestions: app.repo.listWrongQuestions(exam.topicId),
+        })
+        return
+      }
+
+      const learnWrongListMatch = pathname.match(/^\/learning\/([^/]+)\/wrong-questions$/)
+      if (method === 'GET' && learnWrongListMatch) {
+        const topicId = decodeURIComponent(learnWrongListMatch[1]!)
+        sendJson(res, 200, { ok: true, wrongQuestions: app.repo.listWrongQuestions(topicId) })
         return
       }
 
@@ -381,11 +670,34 @@ export function createHttpHandler(app: VideoKbApplication) {
       }
 
       const topicMatch = pathname.match(/^\/topics\/([^/]+)$/)
-      if (method === 'DELETE' && topicMatch) {
+      if (topicMatch) {
         const topicId = decodeURIComponent(topicMatch[1]!)
-        const deleted = app.repo.deleteTopic(topicId)
-        sendJson(res, deleted ? 200 : 404, { ok: deleted, deleted, topicId })
-        return
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req)
+          const kindRaw = typeof body.kind === 'string' ? body.kind : undefined
+          const kind: TopicKind | undefined = (kindRaw === 'product' || kindRaw === 'industry' || kindRaw === 'tech' || kindRaw === 'learning')
+            ? kindRaw
+            : undefined
+          const updated = app.repo.updateTopic(topicId, {
+            name: typeof body.name === 'string' ? body.name : undefined,
+            description: typeof body.description === 'string' ? body.description : undefined,
+            kind,
+            goal: typeof body.goal === 'string' ? body.goal : undefined,
+            autoExpand: typeof body.autoExpand === 'boolean' ? body.autoExpand : undefined,
+          })
+          if (!updated) {
+            sendJson(res, 404, { ok: false, error: '专题/课程不存在' })
+            return
+          }
+          app.mdSync.syncTopicFolder(topicId)
+          sendJson(res, 200, { ok: true, topic: updated })
+          return
+        }
+        if (method === 'DELETE') {
+          const deleted = app.repo.deleteTopic(topicId)
+          sendJson(res, deleted ? 200 : 404, { ok: deleted, deleted, topicId })
+          return
+        }
       }
 
       if (method === 'POST' && pathname === '/synthesize') {
@@ -571,6 +883,42 @@ export function createHttpHandler(app: VideoKbApplication) {
           includeWeb: body.includeWeb === true,
         })
         sendJson(res, 200, { ok: true, brief })
+        return
+      }
+
+      if (method === 'POST' && pathname === '/graph/node-chat') {
+        const body = await readJsonBody(req)
+        const nodeType = String(body.nodeType ?? 'entity') as GraphNodeType
+        const nodeId = String(body.nodeId ?? '').trim()
+        if (!nodeId) fail('INVALID_INPUT', '请提供有效的节点 ID')
+        const result = await app.chatWithGraphNode({
+          nodeType,
+          nodeId,
+          label: typeof body.label === 'string' ? body.label : undefined,
+          brief: typeof body.brief === 'string' ? body.brief : undefined,
+          history: Array.isArray(body.history) ? (body.history as GraphChatMessage[]) : [],
+          question: typeof body.question === 'string' ? body.question : '',
+          includeWeb: body.includeWeb === true,
+        })
+        sendJson(res, 200, { ok: true, ...result })
+        return
+      }
+
+      if (method === 'POST' && pathname === '/graph/node-chat/save-article') {
+        const body = await readJsonBody(req)
+        const nodeType = String(body.nodeType ?? 'entity') as GraphNodeType
+        const nodeId = String(body.nodeId ?? '').trim()
+        if (!nodeId) fail('INVALID_INPUT', '请提供有效的节点 ID')
+        const video = await app.saveGraphNodeChatAsArticle({
+          nodeType,
+          nodeId,
+          label: typeof body.label === 'string' ? body.label : undefined,
+          brief: typeof body.brief === 'string' ? body.brief : undefined,
+          messages: Array.isArray(body.messages) ? (body.messages as GraphChatMessage[]) : [],
+          title: typeof body.title === 'string' ? body.title : undefined,
+          targetTopicId: typeof body.targetTopicId === 'string' && body.targetTopicId ? body.targetTopicId : undefined,
+        })
+        sendJson(res, 200, { ok: true, video })
         return
       }
 

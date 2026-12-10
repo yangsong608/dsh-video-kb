@@ -8,11 +8,13 @@ import { createAsrProvider } from '../analyzer/asr-provider.ts'
 import { AutoCurator } from '../analyzer/auto-curator.ts'
 import { KnowledgeConsolidator } from '../analyzer/consolidator.ts'
 import { DigestService } from '../analyzer/digest-service.ts'
+import { DirectionResearcher } from '../analyzer/direction-researcher.ts'
 import { createEmbeddingProvider } from '../analyzer/embedding-provider.ts'
 import { EvergreenWikiBuilder } from '../analyzer/evergreen-wiki.ts'
 import { GitHubApiEnricher, type IGitHubEnricher } from '../analyzer/github-enricher.ts'
+import { LearningService } from '../analyzer/learning-service.ts'
 import { SkillDistiller } from '../analyzer/skill-distiller.ts'
-import { WebKnowledgeEnricher } from '../analyzer/web-enricher.ts'
+import { searchDuckDuckGoWeb, WebKnowledgeEnricher } from '../analyzer/web-enricher.ts'
 import {
   createLlmProvider,
   createVisionLlmProvider,
@@ -25,6 +27,7 @@ import { KnowledgeRagChat } from '../analyzer/rag-chat.ts'
 import { AdbScrcpyAndroidDriver, type IAndroidDriver } from '../collector/android-driver.ts'
 import { VideoCollector } from '../collector/collector.ts'
 import { YtDlpFfmpegMediaDownloader, type IMediaDownloader } from '../collector/media-downloader.ts'
+import { parseImportedNoteOrMindMap } from '../collector/mindmap-parser.ts'
 import { detectPlatformFromUrl, WebArticleCollector } from '../collector/web-collector.ts'
 import { KnowledgeSynthesizer } from '../exporter/knowledge-synthesizer.ts'
 import { resolveConfig } from '../shared/config.ts'
@@ -38,11 +41,13 @@ import type {
   CollectedMediaItem,
   CollectRequest,
   EmbeddingProvider,
+  GraphChatMessage,
   GraphNodeType,
   LibraryStatus,
   LlmVisionProvider,
   RagChatRequest,
   RagChatResult,
+  TopicKind,
   SynthesisRequest,
   SynthesisResult,
   VideoKbConfig,
@@ -195,6 +200,9 @@ export class VideoKbApplication {
   skillDistiller: SkillDistiller
   autoCurator: AutoCurator
   digestService: DigestService
+  directionResearcher: DirectionResearcher
+  learningService: LearningService
+  private autoExpandTimer: ReturnType<typeof setInterval> | null = null
   private wechatProactiveReply?: (text: string) => Promise<boolean>
 
   constructor(rawConfig?: Partial<VideoKbConfig> & Record<string, unknown>, overrides?: ApplicationOverrides) {
@@ -329,6 +337,21 @@ export class VideoKbApplication {
       pushWechat: text => this.pushProactiveWechat(text),
     })
     this.digestService.startScheduler()
+    const completer = (sys: string, usr: string) => this.completeTextWithDshLlm(sys, usr)
+    this.directionResearcher = new DirectionResearcher({
+      repo: this.repo,
+      mdSync: this.mdSync,
+      synthesizer: this.synthesizer,
+      completeText: completer,
+    })
+    this.learningService = new LearningService({
+      repo: this.repo,
+      completeText: completer,
+    })
+    this.autoExpandTimer = setInterval(() => {
+      void this.directionResearcher.runAutoExpandTick().catch(() => {})
+    }, 60 * 60 * 1000)
+    this.autoExpandTimer.unref?.()
     this.loadPersistedJobs()
   }
 
@@ -502,6 +525,8 @@ export class VideoKbApplication {
     }>
     wikis: Array<{ entityId: string; entityName: string; title: string; sourceCount: number; excerpt: string }>
     skills: Array<{ id: string; slug: string; name: string; status: string; description: string }>
+    topicDocs: Array<{ id: string; topicId: string; topicName: string; docKind: string; title: string; excerpt: string }>
+    learningHints: Array<{ kind: 'wrong-question' | 'learning-step'; topicId: string; topicName: string; title: string; detail: string }>
     suggestions: Array<{
       kind: 'inject-notes' | 'inject-wiki' | 'use-skill' | 'install-skill' | 'web-search'
       label: string
@@ -512,7 +537,7 @@ export class VideoKbApplication {
   }> {
     const query = queryRaw.trim().slice(0, 300)
     if (!query) {
-      return { query: '', notes: [], wikis: [], skills: [], suggestions: [] }
+      return { query: '', notes: [], wikis: [], skills: [], topicDocs: [], learningHints: [], suggestions: [] }
     }
     const qLower = query.toLowerCase()
     const hits = await this.repo.hybridSearch(
@@ -622,7 +647,29 @@ export class VideoKbApplication {
       })
     }
 
-    return { query, notes, wikis, skills, suggestions: suggestions.slice(0, 3) }
+    const topicDocs = this.repo.searchTopicDocuments(query, 2)
+    const learningHints = this.repo.searchLearningHints(query, 2)
+
+    if (topicDocs[0] && suggestions.length < 3) {
+      const td = topicDocs[0]
+      suggestions.push({
+        kind: 'inject-notes',
+        label: `📄 引用专题文档：《${td.title}》`,
+        description: `来自专题「${td.topicName}」，把专业文档要点带入当前对话`,
+        insertText: `${query}\n\n【参考我专题库文档《${td.title}》】：\n${td.excerpt}`,
+      })
+    }
+    if (learningHints[0] && suggestions.length < 3) {
+      const lh = learningHints[0]
+      suggestions.push({
+        kind: 'inject-notes',
+        label: `🎓 ${lh.title}`,
+        description: `来自学习库「${lh.topicName}」：${lh.detail}`,
+        insertText: `请结合我在学习库「${lh.topicName}」中的${lh.kind === 'wrong-question' ? '薄弱错题' : '待学任务'}（${lh.title}：${lh.detail}），为我深入讲解：${query}`,
+      })
+    }
+
+    return { query, notes, wikis, skills, topicDocs, learningHints, suggestions: suggestions.slice(0, 3) }
   }
 
   getStorageSettings(): StorageSettings {
@@ -2005,8 +2052,300 @@ export class VideoKbApplication {
     }
   }
 
+  async completeTextWithDshLlm(system: string, user: string): Promise<string | null> {
+    const llm = this.getDshLlmFn?.()
+    const selector = this.resolveDefaultSummaryModel()
+    if (!llm || typeof llm.prepareCall !== 'function' || !selector?.provider || !selector?.model) {
+      return null
+    }
+    try {
+      const call = await llm.prepareCall(selector)
+      let raw = ''
+      for await (const chunk of call.stream({
+        ...call.config,
+        system,
+        messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
+      })) {
+        if (chunk.type === 'text-delta' && typeof chunk.text === 'string') raw += chunk.text
+        if (chunk.type === 'finish' && chunk.reason?.kind === 'error') break
+      }
+      return raw.trim() || null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 图谱节点右侧检查器：基于本地知识 + 可选实时联网搜索的多轮 Agent 追问。
+   */
+  async chatWithGraphNode(input: {
+    nodeType: GraphNodeType
+    nodeId: string
+    label?: string
+    brief?: string
+    history?: GraphChatMessage[]
+    question: string
+    includeWeb?: boolean
+  }): Promise<{
+    answer: string
+    usedWeb: boolean
+    webRefs: Array<{ title: string; url: string; snippet: string }>
+    usedAi: boolean
+  }> {
+    const question = input.question.trim()
+    if (!question) fail('INVALID_INPUT', '追问内容不能为空')
+
+    const title = (input.label || input.nodeId).trim()
+    const hits = await this.repo.hybridSearch(
+      { query: `${title} ${question}`, mode: 'hybrid', libraryStatus: 'verified', limit: 5 },
+      this.embedding,
+    ).catch(() => [])
+
+    const webRefs: Array<{ title: string; url: string; snippet: string }> = []
+    if (input.includeWeb) {
+      try {
+        const res = await searchDuckDuckGoWeb(`${title} ${question}`, 4)
+        for (const r of res) webRefs.push({ title: r.title, url: r.url, snippet: r.snippet })
+      } catch {
+        // Ignore network errors
+      }
+    }
+
+    const localCtx = hits.map((h, i) => (
+      `[本地笔记${i + 1}] 《${h.video.title}》：${h.video.summary.slice(0, 180)}${h.video.keyPoints[0] ? `；要点：${h.video.keyPoints.slice(0, 3).join('；')}` : ''}`
+    )).join('\n')
+
+    const historyBlock = (input.history ?? []).slice(-6).map(m => (
+      `${m.role === 'user' ? '用户' : 'Agent'}：${m.content}`
+    )).join('\n')
+
+    const system = [
+      '你是多媒体知识库的图谱研究 Agent。请基于当前图谱节点的本地知识库资料、历史对话上下文及（可选的）互联网检索结果，精准、深入地回答用户的追问。',
+      '使用清晰的简体中文 Markdown 分点作答，必要时给出对比、命令/配置示例或行动建议。',
+    ].join('\n')
+    const user = [
+      `当前研究节点：${title}（类型：${input.nodeType}）`,
+      input.brief ? `【节点初始剖析】：\n${input.brief.slice(0, 1000)}` : '',
+      localCtx ? `【本地知识库相关笔记】：\n${localCtx}` : '',
+      webRefs.length > 0 ? `【实时联网参考】：\n${webRefs.map(w => `- ${w.title} (${w.url}): ${w.snippet}`).join('\n')}` : '',
+      historyBlock ? `【前序追问历史】：\n${historyBlock}` : '',
+      `【本轮用户追问】：${question}`,
+    ].filter(Boolean).join('\n\n')
+
+    const aiReply = await this.completeTextWithDshLlm(system, user)
+    if (aiReply) {
+      return { answer: aiReply, usedWeb: webRefs.length > 0, webRefs, usedAi: true }
+    }
+
+    const fallbackLines = [
+      `围绕节点「${title}」与问题「${question}」，基于本地知识库整理如下：`,
+      ...(hits.length > 0
+        ? hits.slice(0, 3).map((h, i) => `${i + 1}. **《${h.video.title}》**：${h.video.summary.slice(0, 160)}`)
+        : ['- 当前本地知识库暂无直接命中该细分问题的笔记，建议开启联网检索或补充相关资料。']),
+      ...(webRefs.length > 0
+        ? ['', '**🌐 联网参考**：', ...webRefs.map(w => `- [${w.title}](${w.url})：${w.snippet}`)]
+        : []),
+    ]
+    return {
+      answer: fallbackLines.join('\n'),
+      usedWeb: webRefs.length > 0,
+      webRefs,
+      usedAi: false,
+    }
+  }
+
+  /**
+   * 将图谱节点初始剖析 + 多轮追问对话由 AI 润色提炼为结构化正式文章入库，挂回原节点并可选归入专题/学习课程。
+   */
+  async saveGraphNodeChatAsArticle(input: {
+    nodeType: GraphNodeType
+    nodeId: string
+    label?: string
+    brief?: string
+    messages: GraphChatMessage[]
+    title?: string
+    targetTopicId?: string
+  }) {
+    const nodeLabel = (input.label || input.nodeId).trim()
+    const transcriptRaw = [
+      input.brief ? `【节点剖析】\n${input.brief}` : '',
+      ...input.messages.map(m => `${m.role === 'user' ? '### 追问' : '### 解答'}\n${m.content}`),
+    ].filter(Boolean).join('\n\n')
+
+    const defaultTitle = input.title?.trim() || `${nodeLabel} · 图谱深度追问沉淀`
+    let title = defaultTitle
+    let summary = `围绕知识图谱节点「${nodeLabel}」展开 ${Math.max(1, Math.ceil(input.messages.length / 2))} 轮深度追问后沉淀的结构化研究文章。`
+    let keyPoints = input.messages
+      .filter(m => m.role === 'user')
+      .map(m => `探讨问题：${m.content.slice(0, 60)}`)
+      .slice(0, 6)
+    let markdown = `# ${title}\n\n${transcriptRaw}`
+
+    const system = [
+      '你是知识沉淀编辑专家。请将图谱节点的初始剖析与多轮追问对话，润色整理成一篇逻辑严密、可直接入库的简体中文结构化知识文章。',
+      '严格输出 JSON（不要 markdown 代码块）：',
+      '{"title":"精炼文章标题","summary":"120-200字摘要","keyPoints":["要点1","要点2","要点3"],"markdown":"结构化 Markdown 正文"}',
+    ].join('\n')
+    const aiRaw = await this.completeTextWithDshLlm(system, `节点：${nodeLabel}\n\n对话记录：\n${transcriptRaw.slice(0, 6000)}`)
+    if (aiRaw) {
+      try {
+        const stripped = aiRaw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '')
+        const s = stripped.indexOf('{')
+        const e = stripped.lastIndexOf('}')
+        if (s !== -1 && e > s) {
+          const parsed = JSON.parse(stripped.slice(s, e + 1)) as Record<string, unknown>
+          if (typeof parsed.title === 'string' && parsed.title.trim()) title = parsed.title.trim()
+          if (typeof parsed.summary === 'string' && parsed.summary.trim()) summary = parsed.summary.trim()
+          if (Array.isArray(parsed.keyPoints) && parsed.keyPoints.length > 0) keyPoints = parsed.keyPoints.map(String).slice(0, 8)
+          if (typeof parsed.markdown === 'string' && parsed.markdown.trim()) markdown = parsed.markdown.trim()
+        }
+      } catch {
+        // Fallback to structured transcript
+      }
+    }
+
+    const account = this.repo.upsertAccount({
+      platform: 'note',
+      externalId: 'graph-agent-research',
+      name: '图谱追问 Agent',
+    })
+    const video = this.repo.upsertVideo({
+      platform: 'note',
+      externalVideoId: `graph-chat-${crypto.randomBytes(5).toString('hex')}`,
+      accountId: account.id,
+      categoryId: input.nodeType === 'category' ? input.nodeId : 'other',
+      title,
+      description: `由图谱节点「${nodeLabel}」多轮追问沉淀`,
+      sourceUrl: '',
+      publishedAt: new Date().toISOString(),
+      durationSec: 0,
+      captureMode: 'direct-url',
+      analysisMode: 'auto',
+      transcript: markdown,
+      summary,
+      keyPoints: keyPoints.length > 0 ? keyPoints : [summary],
+      status: 'analyzed',
+      libraryStatus: 'verified',
+      qualityScore: 4.2,
+      valueTier: 'L2',
+      curationNote: `图谱节点「${nodeLabel}」Agent 多轮追问沉淀`,
+    })
+
+    if (input.nodeType === 'entity') {
+      this.repo.upsertEdge({
+        sourceType: 'video',
+        sourceId: video.id,
+        relation: 'COVERS',
+        targetType: 'entity',
+        targetId: input.nodeId,
+        note: '图谱多轮追问沉淀',
+      })
+    } else if (input.nodeType === 'video') {
+      this.repo.upsertEdge({
+        sourceType: 'video',
+        sourceId: video.id,
+        relation: 'RELATED',
+        targetType: 'video',
+        targetId: input.nodeId,
+        note: '图谱追问延伸',
+      })
+    }
+
+    if (input.targetTopicId) {
+      this.repo.addVideoToTopic(input.targetTopicId, video.id, '图谱追问沉淀')
+      this.mdSync.syncTopicFolder(input.targetTopicId)
+    }
+
+    this.mdSync.syncForVideo(video.id)
+    return this.repo.getVideoById(video.id) ?? video
+  }
+
+  /**
+   * 专题库 / 学习库：导入 .md / .txt / .xmind / .mm 笔记或思维导图并落入原子库 + 挂入当前专题/课程。
+   */
+  importNoteOrMindMapToTopic(topicId: string, input: {
+    filename?: string
+    title?: string
+    contentText?: string
+    contentBase64?: string
+    saveAsTopicMindMap?: boolean
+  }) {
+    const topic = this.repo.getTopicById(topicId)
+    if (!topic) fail('NOT_FOUND', `专题/课程不存在：${topicId}`)
+
+    const parsed = parseImportedNoteOrMindMap(input)
+    const account = this.repo.upsertAccount({
+      platform: 'note',
+      externalId: 'local-note-import',
+      name: '本地笔记/导图导入',
+    })
+    const video = this.repo.upsertVideo({
+      platform: 'note',
+      externalVideoId: `import-${crypto.randomBytes(5).toString('hex')}`,
+      accountId: account.id,
+      categoryId: 'other',
+      title: parsed.title,
+      description: `导入自 ${input.filename || parsed.format}（所属：${topic.name}）`,
+      sourceUrl: '',
+      publishedAt: new Date().toISOString(),
+      durationSec: 0,
+      captureMode: 'local-upload',
+      analysisMode: 'auto',
+      transcript: parsed.markdown,
+      summary: parsed.summary,
+      keyPoints: parsed.keyPoints,
+      status: 'analyzed',
+      libraryStatus: 'verified',
+      qualityScore: 4.0,
+      valueTier: 'L2',
+      curationNote: `导入 ${parsed.format.toUpperCase()} 至「${topic.name}」`,
+    })
+    this.repo.addVideoToTopic(topicId, video.id, `导入(${parsed.format})`)
+    if (parsed.format === 'xmind' || parsed.format === 'mm' || input.saveAsTopicMindMap) {
+      this.repo.updateTopic(topicId, { mindmap: parsed.mindmap })
+    }
+    this.mdSync.syncForVideo(video.id)
+    this.mdSync.syncTopicFolder(topicId)
+    return { video: this.repo.getVideoById(video.id) ?? video, parsed }
+  }
+
+  /**
+   * 专题库 ↔ 学习库一键互转/共享笔记（零复制原子笔记，自动防重名冲突）。
+   */
+  cloneTopicToKind(sourceTopicId: string, targetKind: TopicKind, customName?: string) {
+    const src = this.repo.getTopicById(sourceTopicId)
+    if (!src) fail('NOT_FOUND', `源专题/课程不存在：${sourceTopicId}`)
+    const suffix = targetKind === 'learning' ? ' · 学习课程' : ' · 专题研究'
+    const baseName = customName?.trim() || `${src.name}${suffix}`
+    const existingNames = new Set(this.repo.listTopics().map(t => t.name))
+    let finalName = baseName
+    let idx = 2
+    while (existingNames.has(finalName)) {
+      finalName = `${baseName} (${idx++})`
+    }
+    const created = this.repo.upsertTopic({
+      name: finalName,
+      description: src.description,
+      kind: targetKind,
+      goal: src.goal,
+    })
+    const videos = this.repo.getTopicVideos(sourceTopicId)
+    for (const v of videos) {
+      this.repo.addVideoToTopic(created.id, v.id, `关联自「${src.name}」`)
+    }
+    if (src.mindmap) {
+      this.repo.updateTopic(created.id, { mindmap: src.mindmap })
+    }
+    this.mdSync.syncTopicFolder(created.id)
+    return this.repo.getTopicById(created.id) ?? created
+  }
+
   close(): void {
     this.digestService?.stopScheduler()
+    if (this.autoExpandTimer) {
+      clearInterval(this.autoExpandTimer)
+      this.autoExpandTimer = null
+    }
     this.db.close()
   }
 }

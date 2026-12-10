@@ -389,10 +389,13 @@ export class AnalysisPipeline {
       aspect: '所属领域',
     })
 
-    // Auto-create/join topic collection if detected from video content/series
+    // Auto-join an EXISTING topic only if its name matches; never spam-create random 1-video topics
     if (analysis.topicName && analysis.topicName.trim()) {
-      const topic = this.repo.upsertTopic({ name: analysis.topicName.trim() })
-      this.repo.addVideoToTopic(topic.id, video.id)
+      const targetName = analysis.topicName.trim().toLowerCase()
+      const matched = this.repo.listTopics().find(t => t.name.trim().toLowerCase() === targetName)
+      if (matched) {
+        this.repo.addVideoToTopic(matched.id, video.id)
+      }
     }
 
     this.repo.replaceVideoTags(video.id, analysis.tags)

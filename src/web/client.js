@@ -11,6 +11,7 @@ window.__ModuleLoader__.load({
 		const STYLE_ID = "vkb-chat-companion-style";
 		const PIN_KEY = "dsh_vkb_companion_pinned";
 		const ENABLED_KEY = "dsh_vkb_companion_enabled";
+		const WIDTH_KEY = "dsh_vkb_companion_width";
 
 		function isCompanionEnabled() {
 			try { return localStorage.getItem(ENABLED_KEY) !== "0"; } catch { return true; }
@@ -72,7 +73,9 @@ window.__ModuleLoader__.load({
 				`#${COMPANION_ID} .vkb-pill{pointer-events:auto;display:flex;align-items:center;gap:6px;padding:8px 12px;border-radius:999px;background:rgba(15,23,42,0.92);border:1px solid rgba(129,140,248,0.45);box-shadow:0 8px 24px rgba(0,0,0,0.35);cursor:pointer;font-size:12.5px;font-weight:600;color:#e2e8f0;backdrop-filter:blur(10px);transition:transform .15s,border-color .15s;}`,
 				`#${COMPANION_ID} .vkb-pill:hover{transform:translateY(-1px);border-color:#818cf8;}`,
 				`#${COMPANION_ID} .vkb-badge{background:#6366f1;color:#fff;font-size:11px;padding:1px 7px;border-radius:999px;font-weight:700;}`,
-				`#${COMPANION_ID} .vkb-drawer{pointer-events:auto;width:336px;max-height:calc(100vh - 96px);display:flex;flex-direction:column;border-radius:12px;background:rgba(13,18,34,0.96);border:1px solid rgba(129,140,248,0.32);box-shadow:0 16px 44px rgba(0,0,0,0.48);backdrop-filter:blur(12px);overflow:hidden;}`,
+				`#${COMPANION_ID} .vkb-drawer{position:relative;pointer-events:auto;width:340px;min-width:280px;max-width:min(640px,85vw);max-height:calc(100vh - 96px);display:flex;flex-direction:column;border-radius:12px;background:rgba(13,18,34,0.96);border:1px solid rgba(129,140,248,0.32);box-shadow:0 16px 44px rgba(0,0,0,0.48);backdrop-filter:blur(12px);overflow:hidden;}`,
+				`#${COMPANION_ID} .vkb-resizer{position:absolute;top:0;left:0;bottom:0;width:6px;cursor:ew-resize;z-index:10;background:transparent;transition:background .15s;}`,
+				`#${COMPANION_ID} .vkb-resizer:hover,#${COMPANION_ID} .vkb-resizer.dragging{background:rgba(129,140,248,0.55);}`,
 				`#${COMPANION_ID} .vkb-head{display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border-bottom:1px solid rgba(148,163,184,0.18);background:rgba(30,41,59,0.55);}`,
 				`#${COMPANION_ID} .vkb-btn{border:1px solid rgba(148,163,184,0.28);background:rgba(30,41,59,0.75);color:#e2e8f0;border-radius:6px;padding:3px 8px;font-size:11.5px;cursor:pointer;}`,
 				`#${COMPANION_ID} .vkb-btn:hover{border-color:#818cf8;color:#fff;}`,
@@ -95,7 +98,12 @@ window.__ModuleLoader__.load({
 			document.body.appendChild(root);
 
 			let pinned = false;
-			try { pinned = localStorage.getItem(PIN_KEY) === "1"; } catch { /* ignore */ }
+			let drawerWidth = 340;
+			try {
+				pinned = localStorage.getItem(PIN_KEY) === "1";
+				const savedW = Number(localStorage.getItem(WIDTH_KEY));
+				if (Number.isFinite(savedW) && savedW >= 280 && savedW <= 640) drawerWidth = savedW;
+			} catch { /* ignore */ }
 			let expanded = pinned;
 			let lastQuery = "";
 			let lastData = null;
@@ -177,9 +185,12 @@ window.__ModuleLoader__.load({
 				const skills = lastData?.skills || [];
 				const wikis = lastData?.wikis || [];
 				const notes = lastData?.notes || [];
+				const topicDocs = lastData?.topicDocs || [];
+				const learningHints = lastData?.learningHints || [];
 
 				root.innerHTML = `
-					<div class="vkb-drawer">
+					<div class="vkb-drawer" style="width:${drawerWidth}px;">
+						<div class="vkb-resizer" id="vkbCompResizer" title="左右拖拽调整面板宽度"></div>
 						<div class="vkb-head">
 							<strong style="font-size:12.5px;">📚 多媒体知识伴侣</strong>
 							<div style="display:flex;gap:4px;">
@@ -237,6 +248,34 @@ window.__ModuleLoader__.load({
 													<strong style="color:#fcd34d;">${esc(w.entityName)}（${w.sourceCount} 篇汇聚）</strong>
 													<div class="vkb-meta">${esc(w.excerpt)}</div>
 													<div><button class="vkb-btn" data-act="use-wiki" data-idx="${idx}">➕ 引用综述到对话</button></div>
+												</div>
+											`).join("")}
+										</div>
+									</div>
+								` : ""}
+								${topicDocs.length ? `
+									<div>
+										<div class="vkb-sec-title">🧭 专题专业文档 (${topicDocs.length})</div>
+										<div style="display:flex;flex-direction:column;gap:6px;">
+											${topicDocs.map((td, idx) => `
+												<div class="vkb-card">
+													<strong style="color:#a5b4fc;">${esc(td.title)}</strong>
+													<div class="vkb-meta">专题：${esc(td.topicName)} · ${esc(td.excerpt)}</div>
+													<div><button class="vkb-btn" data-act="use-tdoc" data-idx="${idx}">➕ 引用专题文档</button></div>
+												</div>
+											`).join("")}
+										</div>
+									</div>
+								` : ""}
+								${learningHints.length ? `
+									<div>
+										<div class="vkb-sec-title">🎓 学习库提醒 (${learningHints.length})</div>
+										<div style="display:flex;flex-direction:column;gap:6px;">
+											${learningHints.map((lh, idx) => `
+												<div class="vkb-card">
+													<strong style="color:#fde68a;">${esc(lh.title)}</strong>
+													<div class="vkb-meta">${esc(lh.topicName)} · ${esc(lh.detail)}</div>
+													<div><button class="vkb-btn" data-act="use-lhint" data-idx="${idx}">➕ 请 AI 针对讲解</button></div>
 												</div>
 											`).join("")}
 										</div>
@@ -314,12 +353,50 @@ window.__ModuleLoader__.load({
 					insertIntoChat(`请参考我多媒体知识库中关于「${wk.entityName}」的常青 Wiki 总结来回答：${lastQuery}`);
 					return;
 				}
+				if (act === "use-tdoc" && lastData?.topicDocs?.[idx]) {
+					const td = lastData.topicDocs[idx];
+					insertIntoChat(`${lastQuery}\n\n【参考我专题库文档《${td.title}》】：\n${td.excerpt}`);
+					return;
+				}
+				if (act === "use-lhint" && lastData?.learningHints?.[idx]) {
+					const lh = lastData.learningHints[idx];
+					insertIntoChat(`请结合我在学习库「${lh.topicName}」中的${lh.kind === "wrong-question" ? "薄弱错题" : "待学任务"}（${lh.title}：${lh.detail}），为我深入讲解：${lastQuery}`);
+					return;
+				}
 				if (act === "use-note" && lastData?.notes?.[idx]) {
 					const n = lastData.notes[idx];
 					const snippet = `${lastQuery}\n\n【参考我知识库笔记《${n.title}》】：\n${n.summary}${n.actionableSteps?.length ? "\n步骤：" + n.actionableSteps.join("；") : ""}${n.pitfalls?.length ? "\n避坑：" + n.pitfalls.join("；") : ""}`;
 					insertIntoChat(snippet);
 				}
 			};
+			const onPointerDown = (e) => {
+				const handle = e.target.closest("#vkbCompResizer");
+				if (!handle) return;
+				const drawer = root.querySelector(".vkb-drawer");
+				if (!drawer) return;
+				e.preventDefault();
+				handle.classList.add("dragging");
+				try { handle.setPointerCapture(e.pointerId); } catch {}
+				const startX = e.clientX;
+				const startW = drawer.getBoundingClientRect().width;
+				const onMove = (ev) => {
+					const nextW = Math.round(Math.min(640, Math.max(280, startW + (startX - ev.clientX))));
+					drawerWidth = nextW;
+					drawer.style.width = `${nextW}px`;
+				};
+				const onUp = () => {
+					handle.classList.remove("dragging");
+					try { localStorage.setItem(WIDTH_KEY, String(drawerWidth)); } catch {}
+					handle.removeEventListener("pointermove", onMove);
+					handle.removeEventListener("pointerup", onUp);
+					handle.removeEventListener("pointercancel", onUp);
+				};
+				handle.addEventListener("pointermove", onMove);
+				handle.addEventListener("pointerup", onUp);
+				handle.addEventListener("pointercancel", onUp);
+			};
+
+			root.addEventListener("pointerdown", onPointerDown);
 			root.addEventListener("click", onRootClick);
 
 			const onRootKeydown = (e) => {
@@ -373,6 +450,7 @@ window.__ModuleLoader__.load({
 				if (debounceTimer) clearTimeout(debounceTimer);
 				if (toastTimer) clearTimeout(toastTimer);
 				window.removeEventListener("storage", onStorage);
+				root.removeEventListener("pointerdown", onPointerDown);
 				root.removeEventListener("click", onRootClick);
 				root.removeEventListener("keydown", onRootKeydown);
 				document.removeEventListener("input", onGlobalInput, true);

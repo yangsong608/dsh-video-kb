@@ -9,6 +9,8 @@ import { HeuristicLlmProvider } from '../src/analyzer/llm-provider.ts'
 import { apply, type DshHostContext } from '../src/host/index.ts'
 import { createVideoKbBotHandler } from '../src/host/bot-handler.ts'
 import { parseXiaohongshuHtml, parseZhihuHtml, WebArticleCollector } from '../src/collector/web-collector.ts'
+import { parseImportedNoteOrMindMap } from '../src/collector/mindmap-parser.ts'
+import { VideoKbApplication } from '../src/host/application.ts'
 import { resolveConfig } from '../src/shared/config.ts'
 import { API_PREFIX, createHttpHandler } from '../src/host/routes.ts'
 import type { DshToolDefinition } from '../src/host/tools.ts'
@@ -157,13 +159,18 @@ describe('04. DSH Cordis Plugin Host Integration & HTTP REST API / Web Panel', (
       const panelResp = await fetch(`${base}/panel`)
       assert.equal(panelResp.status, 200)
       const panelHtml = await panelResp.text()
-      assert.ok(panelHtml.includes('DSH Video KB'))
+      assert.ok(panelHtml.includes('DSH Media KB'))
       assert.ok(panelHtml.includes('g6GraphContainer'))
-      assert.ok(panelHtml.includes('articleMindMapBox'))
-      assert.ok(panelHtml.includes('function escHtml'))
-      assert.ok(panelHtml.includes('--dsw-alias-bg-base'))
-      assert.ok(panelHtml.includes('initHostThemeBridge'))
+      assert.ok(panelHtml.includes('/api/video-kb/assets/styles/panel.css'))
+      assert.ok(panelHtml.includes('/api/video-kb/assets/js/01-core.js'))
       assert.ok(panelHtml.includes('data-palette'))
+      const cssText = await (await fetch(`${base}/assets/styles/panel.css`)).text()
+      assert.ok(cssText.includes('--dsw-alias-bg-base'))
+      const coreJs = await (await fetch(`${base}/assets/js/01-core.js`)).text()
+      assert.ok(coreJs.includes('function escHtml'))
+      assert.ok(coreJs.includes('initHostThemeBridge'))
+      const detailJs = await (await fetch(`${base}/assets/js/02-detail.js`)).text()
+      assert.ok(detailJs.includes('articleMindMapBox'))
 
       const badJsonResp = await fetch(`${base}/collect`, {
         method: 'POST',
@@ -1153,6 +1160,297 @@ describe('04. DSH Cordis Plugin Host Integration & HTTP REST API / Web Panel', (
       assert.equal(handler.match(mkMsg('/skill https://example.com/blog')), true)
     } finally {
       if (mockSrv) await new Promise<void>(resolve => mockSrv!.close(() => resolve()))
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('supports mindmap-parser (.xmind/.mm/.md), graph multi-turn chat save, Topic Library, and Learning Library E2E', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vkb-ws-'))
+    let app: VideoKbApplication | null = null
+    let srv: http.Server | null = null
+    try {
+      // 1. Test zero-dependency mindmap-parser (.mm, .md, and stored ZIP .xmind)
+      const mmXml = `<map version="1.0.1"><node TEXT="昇腾架构"><node TEXT="硬件层"><node TEXT="达芬奇架构"/></node><node TEXT="软件层"><node TEXT="CANN"/></node></node></map>`
+      const mmParsed = parseImportedNoteOrMindMap({ filename: 'ascend.mm', contentText: mmXml })
+      assert.equal(mmParsed.format, 'mm')
+      assert.equal(mmParsed.title, '昇腾架构')
+      assert.equal(mmParsed.mindmap.children.length, 2)
+
+      const mdParsed = parseImportedNoteOrMindMap({
+        filename: 'plan.md',
+        contentText: '# RAG 落地指南\n## 检索层\n- BM25 + 向量混合\n## 生成层\n- 引用溯源',
+      })
+      assert.equal(mdParsed.format, 'markdown')
+      assert.equal(mdParsed.title, 'RAG 落地指南')
+      assert.equal(mdParsed.mindmap.children.length, 2)
+
+      // Build minimal valid stored ZIP containing content.json for .xmind
+      const contentJsonBuf = Buffer.from(JSON.stringify([{
+        id: 'sheet1',
+        title: 'Sheet 1',
+        rootTopic: {
+          title: 'AI Agent 商业化',
+          children: { attached: [{ title: '垂直场景' }, { title: '定价模式' }] },
+        },
+      }]), 'utf8')
+      const fnameBuf = Buffer.from('content.json', 'utf8')
+      const localHdr = Buffer.alloc(30 + fnameBuf.length)
+      localHdr.writeUInt32LE(0x04034b50, 0)
+      localHdr.writeUInt16LE(20, 4)
+      localHdr.writeUInt16LE(0, 8)
+      localHdr.writeUInt32LE(contentJsonBuf.length, 18)
+      localHdr.writeUInt32LE(contentJsonBuf.length, 22)
+      localHdr.writeUInt16LE(fnameBuf.length, 26)
+      fnameBuf.copy(localHdr, 30)
+      const cdOffset = localHdr.length + contentJsonBuf.length
+      const cdHdr = Buffer.alloc(46 + fnameBuf.length)
+      cdHdr.writeUInt32LE(0x02014b50, 0)
+      cdHdr.writeUInt16LE(20, 4)
+      cdHdr.writeUInt16LE(20, 6)
+      cdHdr.writeUInt16LE(0, 10)
+      cdHdr.writeUInt32LE(contentJsonBuf.length, 20)
+      cdHdr.writeUInt32LE(contentJsonBuf.length, 24)
+      cdHdr.writeUInt16LE(fnameBuf.length, 28)
+      cdHdr.writeUInt32LE(0, 42)
+      fnameBuf.copy(cdHdr, 46)
+      const eocd = Buffer.alloc(22)
+      eocd.writeUInt32LE(0x06054b50, 0)
+      eocd.writeUInt16LE(1, 8)
+      eocd.writeUInt16LE(1, 10)
+      eocd.writeUInt32LE(cdHdr.length, 12)
+      eocd.writeUInt32LE(cdOffset, 16)
+      const xmindZip = Buffer.concat([localHdr, contentJsonBuf, cdHdr, eocd])
+      const xmindParsed = parseImportedNoteOrMindMap({ filename: 'agent.xmind', contentBase64: xmindZip.toString('base64') })
+      assert.equal(xmindParsed.format, 'xmind')
+      assert.equal(xmindParsed.title, 'AI Agent 商业化')
+      assert.equal(xmindParsed.mindmap.children.length, 2)
+
+      // 2. Spin up real HTTP server over VideoKbApplication
+      app = new VideoKbApplication({
+        dataRoot: tmpDir,
+        vaultRoot: path.join(tmpDir, 'vault'),
+        mediaRoot: path.join(tmpDir, 'media'),
+        dbPath: path.join(tmpDir, 'test.sqlite'),
+      }, {
+        asr: new MockAsrProvider(),
+        llm: new HeuristicLlmProvider(),
+      })
+
+      const acc = app.repo.upsertAccount({ platform: 'web', externalId: 'tester', name: '测试作者' })
+      const seedVideo = app.repo.upsertVideo({
+        platform: 'web',
+        externalVideoId: 'seed-1',
+        accountId: acc.id,
+        categoryId: 'other',
+        title: '国产大模型昇腾 vLLM 部署实战',
+        description: '完整介绍 CANN 与 vLLM-Ascend 生产部署步骤',
+        sourceUrl: 'https://example.com/ascend',
+        publishedAt: new Date().toISOString(),
+        durationSec: 0,
+        captureMode: 'direct-url',
+        analysisMode: 'auto',
+        transcript: '昇腾 NPU 部署需要对齐 CANN 版本与驱动，使用 vLLM-Ascend 提升吞吐。',
+        summary: '总结昇腾 NPU 上部署 vLLM 的版本对齐、算子优化与排障步骤。',
+        keyPoints: ['CANN 与驱动版本必须严格对齐', '使用 vLLM-Ascend 加速推理吞吐'],
+        actionableSteps: ['校验 CANN 与固件版本矩阵', '启动 vLLM-Ascend 服务并压测首字延迟'],
+        pitfalls: ['忽略算子缓存导致冷启动超时'],
+        status: 'analyzed',
+        libraryStatus: 'verified',
+        qualityScore: 4.5,
+        valueTier: 'L3',
+      })
+      const ent = app.repo.upsertEntity({ kind: 'topic', name: 'CANN', description: '昇腾异构计算架构' })
+      app.repo.upsertEdge({ sourceType: 'video', sourceId: seedVideo.id, relation: 'COVERS', targetType: 'entity', targetId: ent.id })
+
+      const handler = createHttpHandler(app)
+      srv = http.createServer((req, res) => { void handler(req, res) })
+      await new Promise<void>(resolve => srv!.listen(0, '127.0.0.1', () => resolve()))
+      const addr = srv.address() as { port: number }
+      const base = `http://127.0.0.1:${addr.port}${API_PREFIX}`
+      const reqJson = async (p: string, opts?: RequestInit) => {
+        const r = await fetch(base + p, {
+          ...opts,
+          headers: { 'Content-Type': 'application/json', ...(opts?.headers || {}) },
+        })
+        return { status: r.status, data: await r.json() as Record<string, any> }
+      }
+
+      // 3. Graph node multi-turn chat + save as verified article linked to node & topic
+      const topicRes = await reqJson('/topics', {
+        method: 'POST',
+        body: JSON.stringify({ name: '国产算力推理方案', kind: 'product', goal: '沉淀昇腾部署 PRD 与架构设计' }),
+      })
+      assert.equal(topicRes.status, 200)
+      const topicId = topicRes.data.topic.id as string
+      assert.equal(topicRes.data.topic.kind, 'product')
+
+      const chatRes = await reqJson('/graph/node-chat', {
+        method: 'POST',
+        body: JSON.stringify({
+          nodeType: 'entity',
+          nodeId: ent.id,
+          label: 'CANN',
+          question: 'CANN 版本对齐有哪些核心注意事项？',
+          includeWeb: false,
+        }),
+      })
+      assert.equal(chatRes.status, 200)
+      assert.ok(typeof chatRes.data.answer === 'string' && chatRes.data.answer.length > 10)
+
+      const saveArtRes = await reqJson('/graph/node-chat/save-article', {
+        method: 'POST',
+        body: JSON.stringify({
+          nodeType: 'entity',
+          nodeId: ent.id,
+          label: 'CANN',
+          messages: [
+            { role: 'user', content: 'CANN 版本对齐有哪些注意事项？' },
+            { role: 'assistant', content: chatRes.data.answer },
+          ],
+          targetTopicId: topicId,
+        }),
+      })
+      assert.equal(saveArtRes.status, 200)
+      assert.equal(saveArtRes.data.video.platform, 'note')
+      assert.equal(saveArtRes.data.video.libraryStatus, 'verified')
+
+      // 4. Topic Library: batch pick, import .mm, workspace, breadth/depth, doc generate/edit/export
+      const batchRes = await reqJson(`/topics/${encodeURIComponent(topicId)}/videos/batch`, {
+        method: 'POST',
+        body: JSON.stringify({ addVideoIds: [seedVideo.id], removeVideoIds: [] }),
+      })
+      assert.equal(batchRes.status, 200)
+      assert.ok(batchRes.data.videos.length >= 2)
+
+      const importRes = await reqJson(`/topics/${encodeURIComponent(topicId)}/import-note`, {
+        method: 'POST',
+        body: JSON.stringify({ filename: 'ascend.mm', contentText: mmXml, saveAsTopicMindMap: true }),
+      })
+      assert.equal(importRes.status, 200)
+      assert.equal(importRes.data.format, 'mm')
+
+      const breadthRes = await reqJson(`/topics/${encodeURIComponent(topicId)}/expand-breadth`, {
+        method: 'POST',
+        body: JSON.stringify({ includeWeb: false }),
+      })
+      assert.equal(breadthRes.status, 200)
+      assert.ok(breadthRes.data.radar.gaps.length >= 1)
+
+      const depthRes = await reqJson(`/topics/${encodeURIComponent(topicId)}/expand-depth`, {
+        method: 'POST',
+        body: JSON.stringify({ focusTopic: 'vLLM-Ascend 多卡并行调优', includeWeb: false }),
+      })
+      assert.equal(depthRes.status, 200)
+      assert.equal(depthRes.data.video.platform, 'note')
+
+      const docGenRes = await reqJson(`/topics/${encodeURIComponent(topicId)}/documents/generate`, {
+        method: 'POST',
+        body: JSON.stringify({ docKind: 'prd' }),
+      })
+      assert.equal(docGenRes.status, 200)
+      const docId = docGenRes.data.document.id as string
+      assert.equal(docGenRes.data.document.docKind, 'prd')
+
+      const docPatchRes = await reqJson(`/topics/${encodeURIComponent(topicId)}/documents/${encodeURIComponent(docId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ title: '国产算力推理平台 PRD v1.0', markdownContent: '# 国产算力推理平台 PRD\n\n## 目标\n- 支持昇腾 CANN 高吞吐推理' }),
+      })
+      assert.equal(docPatchRes.status, 200)
+
+      const docExpRes = await reqJson(`/topics/${encodeURIComponent(topicId)}/documents/${encodeURIComponent(docId)}/export`, {
+        method: 'POST',
+        body: JSON.stringify({ format: 'markdown' }),
+      })
+      assert.equal(docExpRes.status, 200)
+      assert.ok(fs.existsSync(docExpRes.data.fullPath))
+
+      // 5. Clone Topic -> Learning Course (zero-copy sharing & UNIQUE name guard)
+      const cloneRes = await reqJson(`/topics/${encodeURIComponent(topicId)}/clone-to-kind`, {
+        method: 'POST',
+        body: JSON.stringify({ targetKind: 'learning' }),
+      })
+      assert.equal(cloneRes.status, 200)
+      const courseId = cloneRes.data.topic.id as string
+      assert.equal(cloneRes.data.topic.kind, 'learning')
+      assert.ok(cloneRes.data.topic.videoCount >= 3)
+
+      // 6. Learning Library: AI plan, check-in, daily digest reminder, mixed exam, AI grading, wrong-answer book
+      const planRes = await reqJson(`/learning/${encodeURIComponent(courseId)}/plan/generate`, {
+        method: 'POST',
+        body: JSON.stringify({ targetDays: 7, dailyMinutes: 30, goal: '7天掌握昇腾部署' }),
+      })
+      assert.equal(planRes.status, 200)
+      assert.ok(planRes.data.plan.steps.length >= 2)
+      const firstStepId = planRes.data.plan.steps[0].id as string
+
+      const toggleRes = await reqJson(`/learning/${encodeURIComponent(courseId)}/plan/steps/${encodeURIComponent(firstStepId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ completed: true }),
+      })
+      assert.equal(toggleRes.status, 200)
+      assert.ok(toggleRes.data.stats.completedSteps === 1)
+
+      const digestRes = await reqJson('/digest/latest?period=daily')
+      assert.equal(digestRes.status, 200)
+      assert.ok(Array.isArray(digestRes.data.report.learningTasks) && digestRes.data.report.learningTasks.length >= 1)
+
+      const examGenRes = await reqJson(`/learning/${encodeURIComponent(courseId)}/exams/generate`, {
+        method: 'POST',
+        body: JSON.stringify({ count: 5, difficulty: 'intermediate' }),
+      })
+      assert.equal(examGenRes.status, 200)
+      const exam = examGenRes.data.exam
+      assert.ok(exam.questions.length >= 3)
+
+      // Deliberately answer first question wrong & leave short answer brief to trigger wrong-answer capture
+      const answers: Record<string, string> = {}
+      for (let i = 0; i < exam.questions.length; i++) {
+        const q = exam.questions[i]
+        if (i === 0) answers[q.id] = q.type === 'true_false' ? '错误' : 'D'
+        else if (q.type === 'single_choice') answers[q.id] = 'A'
+        else if (q.type === 'true_false') answers[q.id] = '正确'
+        else answers[q.id] = '校验 CANN 版本矩阵并启动 vLLM-Ascend 服务，规避冷启动算子缓存超时。'
+      }
+
+      const submitRes = await reqJson(`/learning/exams/${encodeURIComponent(exam.id)}/submit`, {
+        method: 'POST',
+        body: JSON.stringify({ answers }),
+      })
+      assert.equal(submitRes.status, 200)
+      assert.equal(submitRes.data.exam.status, 'graded')
+      assert.ok(submitRes.data.wrongQuestions.length >= 1)
+
+      const firstWrong = submitRes.data.wrongQuestions[0]
+      const masterRes = await reqJson(
+        `/learning/exams/${encodeURIComponent(firstWrong.examId)}/wrong/${encodeURIComponent(firstWrong.questionId)}/master`,
+        { method: 'POST', body: JSON.stringify({ mastered: true }) },
+      )
+      assert.equal(masterRes.status, 200)
+      assert.equal(masterRes.data.wrongQuestions.find((w: any) => w.questionId === firstWrong.questionId)?.mastered, true)
+
+      // 7. Companion unified recall includes topicDocs & learningHints
+      const compRes = await reqJson('/companion/suggest', {
+        method: 'POST',
+        body: JSON.stringify({ query: '国产算力 昇腾 CANN PRD' }),
+      })
+      assert.equal(compRes.status, 200)
+      assert.ok(Array.isArray(compRes.data.topicDocs) && compRes.data.topicDocs.length >= 1)
+      assert.ok(Array.isArray(compRes.data.learningHints))
+
+      // 8. Modular panel.html static CSS & JS assets are served with correct MIME types
+      const cssRes = await fetch(base + '/assets/styles/panel.css')
+      assert.equal(cssRes.status, 200)
+      assert.ok((cssRes.headers.get('content-type') || '').includes('text/css'))
+      for (const jsFile of ['01-core.js', '02-detail.js', '03-graph.js', '04-governance.js', '05-collect-setup.js', '06-skills.js', '07-workspaces.js', '08-boot.js']) {
+        const jsRes = await fetch(base + '/assets/js/' + jsFile)
+        assert.equal(jsRes.status, 200, `Expected 200 for ${jsFile}`)
+        assert.ok((jsRes.headers.get('content-type') || '').includes('application/javascript'))
+      }
+      const badAsset = await fetch(base + '/assets/js/..%2Fpanel.html')
+      assert.equal(badAsset.status, 404)
+    } finally {
+      if (srv) await new Promise<void>(resolve => srv!.close(() => resolve()))
+      app?.close()
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })

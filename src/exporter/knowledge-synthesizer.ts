@@ -657,4 +657,94 @@ export class KnowledgeSynthesizer {
       files,
     }
   }
+
+  /**
+   * 直接将已有 Markdown 专业文档（如专题库 PRD / 行业分析 / 系统设计）导出为 Markdown / PDF / PPTX。
+   */
+  async exportMarkdownDocument(input: {
+    title: string
+    subtitle?: string
+    markdown: string
+    formats: SynthesisFormat[]
+  }): Promise<SynthesisResult['files']> {
+    const lines = input.markdown.replace(/\r\n/g, '\n').split('\n')
+    const sections: SynthesizedDocument['sections'] = []
+    let currentHeading = '核心内容'
+    let currentParas: string[] = []
+    let currentBullets: string[] = []
+
+    const flush = () => {
+      if (currentParas.length === 0 && currentBullets.length === 0) return
+      sections.push({
+        heading: currentHeading,
+        explanation: currentParas.join('\n').trim() || currentBullets.slice(0, 2).join('；'),
+        bullets: currentBullets.slice(0, 12),
+        sourceVideos: [],
+      })
+      currentParas = []
+      currentBullets = []
+    }
+
+    for (const raw of lines) {
+      const t = raw.trim()
+      if (!t || t.startsWith('# ')) continue
+      const h2 = t.match(/^#{2,3}\s+(.+)$/)
+      if (h2) {
+        flush()
+        currentHeading = h2[1]!.trim()
+        continue
+      }
+      const b = t.match(/^(?:[-*+]|\d+\.)\s+(.+)$/)
+      if (b) {
+        currentBullets.push(b[1]!.trim())
+      } else if (!t.startsWith('>')) {
+        currentParas.push(t)
+      }
+    }
+    flush()
+
+    if (sections.length === 0) {
+      sections.push({
+        heading: input.title,
+        explanation: input.markdown.slice(0, 600),
+        bullets: [],
+        sourceVideos: [],
+      })
+    }
+
+    const doc: SynthesizedDocument = {
+      title: input.title,
+      subtitle: input.subtitle || '多媒体知识库专题专业文档',
+      overview: sections[0]?.explanation.slice(0, 240) || input.title,
+      sections,
+      projects: [],
+      takeaways: sections.slice(0, 4).map(s => s.heading),
+    }
+
+    const exportDir = path.join(this.getVaultRoot(), 'exports')
+    fs.mkdirSync(exportDir, { recursive: true })
+    const dateStr = new Date().toISOString().slice(0, 10)
+    const stamp = `${dateStr}-${Date.now().toString().slice(-4)}-${safeSlug(input.title)}`
+    const files: SynthesisResult['files'] = []
+
+    if (input.formats.includes('markdown')) {
+      const mdName = `${stamp}.md`
+      const mdPath = path.join(exportDir, mdName)
+      fs.writeFileSync(mdPath, input.markdown, 'utf8')
+      files.push({ format: 'markdown', filename: mdName, fullPath: mdPath })
+    }
+    if (input.formats.includes('pdf')) {
+      const html = this.renderPrintableHtml(doc, dateStr)
+      const pdfTarget = path.join(exportDir, `${stamp}.pdf`)
+      const pdfOut = await this.exportPdf(html, pdfTarget)
+      files.push({ format: 'pdf', filename: path.basename(pdfOut.pdfPath), fullPath: pdfOut.pdfPath })
+    }
+    if (input.formats.includes('pptx')) {
+      const pptxName = `${stamp}.pptx`
+      const pptxPath = path.join(exportDir, pptxName)
+      await this.exportPptx(doc, dateStr, pptxPath)
+      files.push({ format: 'pptx', filename: pptxName, fullPath: pptxPath })
+    }
+    return files
+  }
 }
