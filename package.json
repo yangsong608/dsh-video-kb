@@ -1,0 +1,43 @@
+{
+  "name": "dsh-video-kb",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DeepSeek Harness 插件：安卓手机抖音/B站视频采集、多模态分析、GitHub资源提取与知识图谱库",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json",
+    "./client": "./lib/client.js"
+  },
+  "files": [
+    "lib",
+    "src/web",
+    "cordis.patch.yml",
+    "README.md",
+    "docs"
+  ],
+  "engines": {
+    "node": ">=22.19.0",
+    "dsh": ">=0.2.1-rc.2 <1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node -e \"import('node:fs').then(fs=>{fs.mkdirSync('lib/web/vendor',{recursive:true});fs.copyFileSync('src/web/panel.html','lib/web/panel.html');fs.copyFileSync('src/web/client.js','lib/client.js');if(fs.existsSync('src/web/vendor')){for(const f of fs.readdirSync('src/web/vendor')){if(f.endsWith('.js'))fs.copyFileSync('src/web/vendor/'+f,'lib/web/vendor/'+f)}}})\"",
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
+    "test": "node --test --test-concurrency=1 tests/*.test.ts",
+    "check": "pnpm run typecheck && pnpm run build && pnpm run test",
+    "serve": "node scripts/serve.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.8.3"
+  }
+}

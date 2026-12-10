@@ -1,0 +1,29 @@
+# 依赖
+node_modules/
+
+# 构建产物（tsc 输出 + 从 src/web 复制的前端资源）
+lib/
+dist/
+
+# 运行时数据（知识库索引、采集产物、导出报告）
+data/
+kb/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+exports/
+output/
+media/
+downloads/
+
+# 本地环境与凭据
+.env
+.env.*
+*.key
+*.pem
+
+# 日志与系统文件
+*.log
+.DS_Store
+**.DS_Store
